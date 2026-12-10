@@ -7,6 +7,8 @@
 - **賽前情勢預測**：選客隊與主隊，自動帶入 ESPN 的賽程體能（背靠背 B2B）、傷兵名單，再結合攻防效率、四因子對位與近 10 場動能，算出雙方勝率、預測讓分與預測總分。
 - **即時賽況勝率**：輸入目前比分與剩餘時間（或直接同步 ESPN 即時比分），看主隊勝率隨比賽進行的走勢曲線，關鍵時刻與垃圾時間會有提醒。
 - **近期賽程列**：頁面上方會自動載入近期賽事，點一場比賽只會選取它，不會自動跳頁；再按提示裡的按鈕決定要看賽前預測還是即時勝率。
+- **預測紀錄**：「預測紀錄」頁籤會自動存下每一場賽前預測，比賽打完自動對帳，顯示準確率、Brier 分數、logLoss 與校準情形，還可以匯出 JSON / CSV 拿去訓練。
+- **訓練好的模型權重**：賽前勝率用的是 `backend/model_weights.json` 的訓練權重（2026-12-06，2701 場，準確率 68.76%），不是寫死數字；頁面上會顯示模型版本。
 
 ## 資料來源
 
@@ -56,23 +58,87 @@ npm run test     # 執行測試（vitest）
 1. **選比賽**：在上方賽程列點一場比賽，或直接在「客隊 / 主隊」選單搜尋球隊（今日有比賽的球隊會排在最前面）。
 2. **看賽前預測**：在「賽前情勢預測」頁籤看雙方勝率、預測讓分與總分，以及右邊的「情勢影響拆解」（「+」代表對主隊有利）。想自己假設狀況（例如某位球員缺陣、中立場地），可以打開「假設調整（What-if）」；上面會明確顯示現在是「自動偵測中（ESPN）」還是「手動微調中」，隨時可以按「恢復自動偵測」回到自動模式。
 3. **看即時勝率**：比賽開始後切到「即時賽況勝率」頁籤，按「同步 ESPN 即時比分」，或直接輸入比分與剩餘時間，試算不同比分下的勝率變化。
+4. **看過往預測、拿去訓練**：切到「預測紀錄」頁籤，看準確率與校準情形；要訓練時按「匯出 JSON」，再照上面「模型與訓練」一節跑 `backend/train.py`。
+
+## 預測紀錄：過往預測存在哪裡？
+
+- 每次顯示賽前預測，系統就會自動記一筆：日期、對戰組合、預測勝率、讓分、總分、各因子拆解，以及當時的體能、傷兵與場地設定。賽程列上的比賽和手動選的對戰都會記，同一場不會重複記。
+- 比賽打完、ESPN 回報終場比分後，該筆紀錄會自動結算為「猜對 / 猜錯」。
+- 第一次開啟時，紀錄頁會先帶入 `backend/model_weights.json` 裡的 10 場回測（2026-12-02–05，標示為「回測」），所以一進來就有東西可以看。
+- 紀錄存在這台瀏覽器的 localStorage，換電腦不會跟著走。請用「預測紀錄」頁的「匯出 JSON」備份或帶走；匯出的 JSON 可以直接餵給 `backend/train.py`。
+- 指標只用「已結算」的比賽計算：準確率 = 猜對 / 已結算；Brier 分數與 logLoss 都是越低越好。
+
+## 模型與訓練
+
+### 權重檔案
+
+- 權重來源是 `backend/model_weights.json`（訓練日期、2701 場、準確率 68.76%、Brier 0.2005、logLoss 0.5857，以及主場 1.93、Net 評分 0.575、B2B、動能、eFG 等係數）。
+- 前端用的是它的副本 `src/data/model_weights.json`，由 `src/lib/probability/trainedWeights.ts` 讀取；`src/lib/probability/situationalModel.ts` 不再寫死主場優勢等數字。
+- 重新訓練後，請同步副本再測試：
+
+```bash
+cp backend/model_weights.json src/data/model_weights.json
+npm run build
+npm run test
+```
+
+### 在你的電腦上跑訓練
+
+前置需求：Python 3（不需額外套件，只用標準函式庫）。
+
+```bash
+# 1. 先在 App「預測紀錄」頁按「匯出 JSON（給 train.py）」，存成 predictions-history.json
+# 2. 只看結果，不寫檔：
+python3 backend/train.py --input predictions-history.json --dry-run
+
+# 3. 真的更新權重檔（只新增 / 更新 calibration 欄位，原始權重不動）：
+python3 backend/train.py --input predictions-history.json --output backend/model_weights.json
+
+# 4. 同步到前端並檢查：
+cp backend/model_weights.json src/data/model_weights.json
+npm run build
+npm run test
+```
+
+預設是「校準」而非「重訓」：用已結算的比賽學一個 Platt scaling 校準（`a + b * logit(p)`），修正模型太自信或太保守的問題。校準結果存在權重檔的 `calibration` 欄位，前端下次開啟自動套用。
+
+完整重訓權重（`--refit-weights`）需要 CSV 提供特徵欄位（`netDiff,homeB2B,awayB2B,momentumDiff,efgDiff`）且至少 50 場已結算比賽；資料不夠時腳本會明確拒絕並改做校準，不會假裝重訓成功。
+
+```bash
+python3 backend/train.py --input data.csv --refit-weights
+```
+
+### 範例資料（只能測腳本，不能當正式訓練）
+
+`backend/sample_training_data.csv` 就是權重檔裡那 10 場真實回測，可用來測試腳本能不能跑：
+
+```bash
+python3 backend/train.py --input backend/sample_training_data.csv --dry-run
+```
+
+10 場比賽遠遠不夠真正校準或重訓，跑出來的數字看看就好。請先讓 App 每天自動累積預測紀錄，至少 20 場以上再談校準，50 場以上再談重訓。
 
 ## 專案結構
 
 ```text
 src/
-  App.tsx                  # 主程式：分頁切換、選取比賽、自動/手動狀態
+  App.tsx                  # 主程式：分頁切換、選取比賽、自動/手動狀態、預測紀錄的存取
   components/
     LiveScoreboardBar.tsx  # 上方近期賽程列
     PreGameView.tsx        # 賽前預測：選隊、情報、情勢拆解
     InGameSimulator.tsx    # 即時模擬器：比分、時間、勝率走勢
     ProbabilityBar.tsx     # 勝率長條
     TeamPicker.tsx         # 可搜尋的球隊選單
+    PredictionHistoryView.tsx  # 預測紀錄：指標、校準、列表、匯出/匯入
   data/teams.ts            # 30 支球隊基礎數據
-  lib/probability/         # 勝率模型（situationalModel.ts）
+  data/model_weights.json  # 訓練權重的前端副本（來源：backend/model_weights.json）
+  lib/probability/         # 勝率模型（situationalModel.ts、trainedWeights.ts）
+  lib/predictionHistory.ts # 預測紀錄的存取、結算、指標、匯出/匯入
   services/espnApi.ts      # ESPN 比分、賽程、傷兵抓取
 backend/
-  model_weights.json       # 模型權重
+  model_weights.json       # 模型權重（來源）
+  train.py                 # 校準 / 重訓腳本（Python 標準函式庫 only）
+  sample_training_data.csv # 10 場回測範例（僅供測試腳本）
 ```
 
 ## 注意事項

@@ -1,5 +1,45 @@
 import type { NBATeam } from '../../data/teams';
 import { clamp, normalCDF } from './math';
+import {
+  TRAINED_MODEL_CALIBRATION,
+  TRAINED_MODEL_WEIGHTS,
+  type ModelCalibration,
+  type ModelWeights,
+} from './trainedWeights';
+
+export type { ModelCalibration, ModelWeights } from './trainedWeights';
+
+/**
+ * 呼叫端可以傳入部分權重來覆寫訓練權重（例如測試、或 train.py 產出
+ * 新權重後的試算）。沒傳的欄位一律用訓練好的權重，不再寫死。
+ */
+export type ModelWeightsInput = Partial<ModelWeights> & {
+  calibration?: ModelCalibration | null;
+};
+
+export function resolveModelWeights(
+  input?: ModelWeightsInput
+): { weights: ModelWeights; calibration: ModelCalibration | null } {
+  return {
+    weights: { ...TRAINED_MODEL_WEIGHTS, ...(input ?? {}) },
+    calibration:
+      input && 'calibration' in input
+        ? (input.calibration ?? null)
+        : TRAINED_MODEL_CALIBRATION,
+  };
+}
+
+/** Platt scaling：p_cal = sigmoid(a + b * logit(p))。沒有校準參數時原樣回傳。 */
+export function applyCalibration(
+  p: number,
+  calibration: ModelCalibration | null
+): number {
+  if (!calibration) return p;
+  const clamped = clamp(p, 0.001, 0.999);
+  const logit = Math.log(clamped / (1 - clamped));
+  const z = calibration.a + calibration.b * logit;
+  return clamp(1 / (1 + Math.exp(-z)), 0.005, 0.995);
+}
 
 export type RestStatus = 'normal' | 'b2b' | '3_in_4' | 'rested_3plus';
 
@@ -15,6 +55,8 @@ export interface PreGameSituationalContext {
   awayInjuryImpact?: number;
   enableFourFactors?: boolean;
   enableMomentum?: boolean;
+  /** 覆寫訓練權重（選填；不傳就用 model_weights.json 的訓練權重）。 */
+  weights?: ModelWeightsInput;
 }
 
 export interface SituationalFactorItem {
@@ -51,6 +93,8 @@ export interface InGameContext {
   awayTimeouts?: number;
   /** Recent scoring run momentum (-10 to +10; positive = home run) */
   scoringRun?: number;
+  /** 覆寫訓練權重（選填；不傳就用 model_weights.json 的訓練權重）。 */
+  weights?: ModelWeightsInput;
 }
 
 export interface InGameCurvePoint {
@@ -70,14 +114,20 @@ export interface InGameAnalysis {
   projectedCurve: InGameCurvePoint[];
 }
 
-export const NBA_GAME_STD_DEV = 11.5;
-const BASE_HOME_COURT_ADVANTAGE = 2.6;
+/** 訓練權重的比賽標準差（model_weights.json 的 gameStdDev）。 */
+export const NBA_GAME_STD_DEV = TRAINED_MODEL_WEIGHTS.gameStdDev;
 const LEAGUE_AVG_ORTG = 114.5;
 
-function restPenaltyPoints(status: RestStatus, isHome: boolean): number {
+function restPenaltyPoints(
+  status: RestStatus,
+  isHome: boolean,
+  weights: ModelWeights
+): number {
   switch (status) {
+    // 背靠背罰分來自訓練權重（homeB2BPenalty / awayB2BPenalty）。
     case 'b2b':
-      return isHome ? -1.5 : -2.7;
+      return isHome ? weights.homeB2BPenalty : weights.awayB2BPenalty;
+    // 4 天 3 戰與充分休息不在訓練權重欄位內，沿用原本的經驗值。
     case '3_in_4':
       return isHome ? -1.0 : -1.6;
     case 'rested_3plus':
@@ -101,15 +151,19 @@ export function calculatePreGameWinProb(
     awayInjuryImpact = 0,
     enableFourFactors = true,
     enableMomentum = true,
+    weights: weightsInput,
   } = ctx;
+  const { weights, calibration } = resolveModelWeights(weightsInput);
 
   const avgPace = (homeTeam.pace + awayTeam.pace) / 2;
   const paceFactor = avgPace / 100;
 
-  // 1. Base Net Rating differential scaled by pace
+  // 1. Base Net Rating differential, scaled by pace and the trained
+  // netRatingWeight (0.575). Without the weight the spread would be
+  // systematically too large.
   const homeNet = homeTeam.ortg - homeTeam.drtg;
   const awayNet = awayTeam.ortg - awayTeam.drtg;
-  const baseNetSpread = (homeNet - awayNet) * paceFactor;
+  const baseNetSpread = (homeNet - awayNet) * paceFactor * weights.netRatingWeight;
 
   const factors: SituationalFactorItem[] = [
     {
@@ -120,18 +174,18 @@ export function calculatePreGameWinProb(
     },
   ];
 
-  // 2. Home Court & Altitude Advantage
+  // 2. Home Court & Altitude Advantage — 主場優勢來自訓練權重 (1.93)。
   let hcaDelta = 0;
   if (!isNeutralSite) {
-    hcaDelta = BASE_HOME_COURT_ADVANTAGE + homeTeam.altitudeBonus;
+    hcaDelta = weights.homeCourtAdvantage + homeTeam.altitudeBonus;
     factors.push({
       id: 'hca',
       label: homeTeam.altitudeBonus > 0 ? '主場與高原優勢' : '主場優勢 (HCA)',
       homeDelta: Number(hcaDelta.toFixed(2)),
       description:
         homeTeam.altitudeBonus > 0
-          ? `標準主場 +${BASE_HOME_COURT_ADVANTAGE} 分 + 高原加成 +${homeTeam.altitudeBonus} 分`
-          : `NBA 歷史主場優勢約 +${BASE_HOME_COURT_ADVANTAGE} 分`,
+          ? `訓練權重主場 +${weights.homeCourtAdvantage} 分 + 高原加成 +${homeTeam.altitudeBonus} 分`
+          : `訓練權重主場優勢 +${weights.homeCourtAdvantage} 分`,
     });
   } else {
     factors.push({
@@ -143,8 +197,8 @@ export function calculatePreGameWinProb(
   }
 
   // 3. Schedule / Fatigue (B2B & Rest)
-  const homeRestPts = restPenaltyPoints(homeRestStatus, true);
-  const awayRestPts = restPenaltyPoints(awayRestStatus, false);
+  const homeRestPts = restPenaltyPoints(homeRestStatus, true, weights);
+  const awayRestPts = restPenaltyPoints(awayRestStatus, false, weights);
   const netRestDelta = homeRestPts - awayRestPts;
   if (netRestDelta !== 0 || homeRestStatus !== 'normal' || awayRestStatus !== 'normal') {
     factors.push({
@@ -166,11 +220,10 @@ export function calculatePreGameWinProb(
     });
   }
 
-  // 5. Recent Form / Momentum (Last 10)
+  // 5. Recent Form / Momentum (Last 10) — 動能權重來自訓練權重 (1.53)。
   let momentumDelta = 0;
   if (enableMomentum) {
-    // Max swing ~ +-1.8 pts when 0.9 vs 0.2
-    momentumDelta = (homeTeam.last10WinPct - awayTeam.last10WinPct) * 2.5;
+    momentumDelta = (homeTeam.last10WinPct - awayTeam.last10WinPct) * weights.momentumWeight;
     factors.push({
       id: 'momentum',
       label: '近期狀態動能 (Last 10)',
@@ -179,10 +232,11 @@ export function calculatePreGameWinProb(
     });
   }
 
-  // 6. Four Factors Style Matchup
+  // 6. Four Factors Style Matchup — eFG 權重來自訓練權重 (0.02，單位為百分點)；
+  // 失誤、籃板、罰球三項不在訓練權重欄位內，沿用原本的經驗係數。
   let fourFactorsDelta = 0;
   if (enableFourFactors) {
-    const efgDiff = (homeTeam.fourFactors.efgPct - awayTeam.fourFactors.efgPct) * 0.12;
+    const efgDiff = (homeTeam.fourFactors.efgPct - awayTeam.fourFactors.efgPct) * weights.efgWeight;
     const tovDiff = (awayTeam.fourFactors.tovPct - homeTeam.fourFactors.tovPct) * 0.14;
     const orbDiff = (homeTeam.fourFactors.orbPct - awayTeam.fourFactors.orbPct) * 0.08;
     const ftrDiff = (homeTeam.fourFactors.ftr - awayTeam.fourFactors.ftr) * 0.05;
@@ -204,7 +258,13 @@ export function calculatePreGameWinProb(
     momentumDelta +
     fourFactorsDelta;
 
-  const homeWinProb = clamp(normalCDF(projectedSpread / NBA_GAME_STD_DEV), 0.005, 0.995);
+  const homeWinProbRaw = clamp(
+    normalCDF(projectedSpread / weights.gameStdDev),
+    0.005,
+    0.995
+  );
+  // 若 train.py 產出過 Platt scaling 校準參數，在這裡套用。
+  const homeWinProb = applyCalibration(homeWinProbRaw, calibration);
   const awayWinProb = 1 - homeWinProb;
 
   // Projected team totals
@@ -244,7 +304,10 @@ export function calculateInGameWinProb(ctx: InGameContext): InGameAnalysis {
     homeTimeouts = 4,
     awayTimeouts = 4,
     scoringRun = 0,
+    weights: weightsInput,
   } = ctx;
+  const { weights } = resolveModelWeights(weightsInput);
+  const gameStdDev = weights.gameStdDev;
 
   const scoreDiff = homeScore - awayScore;
   const clampedMinutes = clamp(minutesRemaining, 0, isOvertime ? 5 : 48);
@@ -289,7 +352,7 @@ export function calculateInGameWinProb(ctx: InGameContext): InGameAnalysis {
   const remainingPreGameComponent = preGameSpread * (clampedMinutes / 48);
 
   // Standard deviation scales with sqrt(t / 48)
-  const remainingStdDev = Math.max(0.8, NBA_GAME_STD_DEV * Math.sqrt(clampedMinutes / 48));
+  const remainingStdDev = Math.max(0.8, gameStdDev * Math.sqrt(clampedMinutes / 48));
 
   const expectedFinalMargin =
     scoreDiff + remainingPreGameComponent + situationalAdjustment;
@@ -315,7 +378,7 @@ export function calculateInGameWinProb(ctx: InGameContext): InGameAnalysis {
       });
     } else {
       const driftAtT = preGameSpread * (t / 48);
-      const sdAtT = Math.max(0.8, NBA_GAME_STD_DEV * Math.sqrt(t / 48));
+      const sdAtT = Math.max(0.8, gameStdDev * Math.sqrt(t / 48));
       const pAtT = clamp(
         normalCDF((scoreDiff + driftAtT + situationalAdjustment * (t / clampedMinutes)) / sdAtT),
         0.001,

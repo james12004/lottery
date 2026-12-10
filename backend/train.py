@@ -1,0 +1,356 @@
+#!/usr/bin/env python3
+"""用累積的預測紀錄校準 / 重訓 NBA 勝率模型。
+
+只用 Python 標準函式庫，不需額外安裝套件。
+
+用法（在 repo 根目錄執行）：
+    # 1. 先在 App 的「預測紀錄」頁按「匯出 JSON（給 train.py）」
+    # 2. 再跑訓練：
+    python3 backend/train.py --input predictions-history.json --output backend/model_weights.json
+    python3 backend/train.py --input predictions-history.json --dry-run   # 只看結果，不寫檔
+    python3 backend/train.py --input data.csv --refit-weights             # 完整重訓權重（需要夠多資料與特徵欄位）
+
+預設行為是「校準」而非「重訓」：
+  用已結算的比賽，學一個 Platt scaling 校準（a + b * logit(p)），
+  修正模型「太過自信 / 太過保守」的問題，原始權重完全不動。
+  校準結果寫進 model_weights.json 的 `calibration` 欄位，前端下次開啟
+  就會自動套用。
+
+--refit-weights 才是真的重訓權重：用邏輯斯迴歸重新估計
+  homeCourtAdvantage / netRatingWeight / homeB2BPenalty /
+  awayB2BPenalty / momentumWeight / efgWeight。
+  它需要 CSV 提供特徵欄位（見下方 FEATURE_COLUMNS），而且
+  至少 50 場已結算比賽；資料不夠時會明確拒絕並改做校準，
+  絕不會拿幾場比賽假裝重訓出新權重。
+
+輸入格式：
+  (a) JSON：App「預測紀錄」頁匯出的檔案（{version, records: [...]} 或純陣列），
+      或 model_weights.json 的 recentBacktest 陣列。
+  (b) CSV：欄位 date,awayTeam,homeTeam,predictedHomeWinProb,actualHomeWin，
+      actualHomeWin 可填 1/0、true/false、yes/no；可加 awayPts/homePts、
+      projectedSpread，以及 --refit-weights 用的特徵欄位。
+
+誠實提醒：repo 裡沒有原始 2701 場比賽的逐場資料，只有 10 場回測。
+  backend/sample_training_data.csv 就是那 10 場，僅供測試腳本能不能跑，
+  10 場比賽遠遠不夠真正重訓或校準——跑出來的數字看看就好。
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+MIN_GAMES_WARNING = 20
+MIN_GAMES_REFIT = 50
+
+# --refit-weights 需要的特徵欄位（CSV 欄位名）。
+# netDiff：主隊 Net Rating 減客隊（已乘上節奏係數，單位：分）
+# homeB2B / awayB2B：1 = 背靠背，0 = 否
+# momentumDiff：主隊近 10 場勝率減客隊（-1 ~ 1）
+# efgDiff：主隊 eFG% 減客隊（百分點）
+FEATURE_COLUMNS = ["netDiff", "homeB2B", "awayB2B", "momentumDiff", "efgDiff"]
+WEIGHT_KEYS = [
+    "homeCourtAdvantage",
+    "netRatingWeight",
+    "homeB2BPenalty",
+    "awayB2BPenalty",
+    "momentumWeight",
+    "efgWeight",
+]
+
+
+def parse_bool(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("1", "true", "yes", "y", "t"):
+            return True
+        if v in ("0", "false", "no", "n", "f"):
+            return False
+    return None
+
+
+def to_float(value: object) -> float | None:
+    try:
+        if value is None or value == "":
+            return None
+        f = float(value)  # type: ignore[arg-type]
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def load_rows(path: str) -> list[dict]:
+    """讀 JSON 或 CSV，統一成 {p, y, features} 的列。"""
+    if not os.path.exists(path):
+        raise SystemExit(f"找不到輸入檔：{path}\n請先在 App「預測紀錄」頁匯出 JSON，或準備 CSV。")
+    rows: list[dict] = []
+    if path.lower().endswith(".json"):
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        items = data if isinstance(data, list) else data.get("records") or data.get("recentBacktest") or []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            p = to_float(item.get("predictedHomeWinProb"))
+            y = parse_bool(item.get("actualHomeWin"))
+            if p is None or y is None:
+                continue
+            row: dict = {"p": p, "y": 1 if y else 0}
+            for key in ("date", "awayTeam", "homeTeam", "projectedSpread"):
+                if item.get(key) is not None:
+                    row[key] = item[key]
+            for col in FEATURE_COLUMNS:
+                v = to_float(item.get(col))
+                if v is not None:
+                    row[col] = v
+            rows.append(row)
+        return rows
+    # CSV
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames is None:
+            raise SystemExit(f"CSV 沒有標頭列：{path}")
+        for item in reader:
+            p = to_float(item.get("predictedHomeWinProb"))
+            y = parse_bool(item.get("actualHomeWin"))
+            if p is None or y is None:
+                continue
+            row = {"p": p, "y": 1 if y else 0}
+            for key in ("date", "awayTeam", "homeTeam", "projectedSpread"):
+                if item.get(key) not in (None, ""):
+                    row[key] = item[key]
+            for col in FEATURE_COLUMNS:
+                v = to_float(item.get(col))
+                if v is not None:
+                    row[col] = v
+            rows.append(row)
+    return rows
+
+
+def clamp_prob(p: float) -> float:
+    return min(0.999, max(0.001, p))
+
+
+def metrics(rows: list[dict], probs: list[float] | None = None) -> dict:
+    """準確率 / Brier / logLoss。probs 不給時用 rows 的原始預測機率。"""
+    if not rows:
+        return {"n": 0, "accuracy": None, "brierScore": None, "logLoss": None}
+    ps = probs if probs is not None else [r["p"] for r in rows]
+    correct = sum(1 for r, p in zip(rows, ps) if (p >= 0.5) == bool(r["y"]))
+    brier = sum((clamp_prob(p) - r["y"]) ** 2 for r, p in zip(rows, ps)) / len(rows)
+    logloss = sum(
+        -(
+            r["y"] * math.log(clamp_prob(p))
+            + (1 - r["y"]) * math.log(1 - clamp_prob(p))
+        )
+        for r, p in zip(rows, ps)
+    ) / len(rows)
+    return {
+        "n": len(rows),
+        "accuracy": round(correct / len(rows), 4),
+        "brierScore": round(brier, 4),
+        "logLoss": round(logloss, 4),
+    }
+
+
+def sigmoid(z: float) -> float:
+    if z >= 0:
+        return 1.0 / (1.0 + math.exp(-z))
+    e = math.exp(z)
+    return e / (1.0 + e)
+
+
+def fit_logistic(
+    xs: list[list[float]], ys: list[int], lr: float = 0.1, iters: int = 2000
+) -> list[float]:
+    """標準函式庫邏輯斯迴歸（梯度下降，特徵先標準化再換算回來）。
+
+    xs 每一列的第一個元素必須是 1（截距）。回傳原始尺度的係數。
+    """
+    n = len(xs)
+    dim = len(xs[0])
+    means = [sum(x[j] for x in xs) / n for j in range(1, dim)]
+    stds = [
+        (sum((x[j] - means[j - 1]) ** 2 for x in xs) / n) ** 0.5 or 1.0
+        for j in range(1, dim)
+    ]
+    zs = [
+        [1.0] + [(x[j] - means[j - 1]) / stds[j - 1] for j in range(1, dim)]
+        for x in xs
+    ]
+    beta = [0.0] * dim
+    for _ in range(iters):
+        grads = [0.0] * dim
+        for z, y in zip(zs, ys):
+            pred = sigmoid(sum(b * v for b, v in zip(beta, z)))
+            err = pred - y
+            for j in range(dim):
+                grads[j] += err * z[j]
+        for j in range(dim):
+            beta[j] -= lr * grads[j] / n
+    # 換算回原始尺度：coef_j = beta_j / std_j；
+    # 截距 = beta_0 - sum(beta_j * mean_j / std_j)
+    coef = [beta[0] - sum(beta[j] * means[j - 1] / stds[j - 1] for j in range(1, dim))]
+    coef += [beta[j] / stds[j - 1] for j in range(1, dim)]
+    return coef
+
+
+def fit_platt(rows: list[dict]) -> tuple[float, float]:
+    """Platt scaling：p_cal = sigmoid(a + b * logit(p))。"""
+    xs = []
+    ys = []
+    for r in rows:
+        p = clamp_prob(r["p"])
+        xs.append([1.0, math.log(p / (1 - p))])
+        ys.append(r["y"])
+    a, b = fit_logistic(xs, ys, lr=0.05, iters=2000)
+    return round(a, 4), round(b, 4)
+
+
+def load_weights_file(path: str) -> dict:
+    if not os.path.exists(path):
+        return {"weights": {}}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def atomic_write_json(path: str, data: dict) -> None:
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".model_weights-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="校準 / 重訓 NBA 勝率模型（標準函式庫 only）")
+    parser.add_argument("--input", default="backend/predictions_history.json",
+                        help="預測紀錄匯出檔（JSON 或 CSV），預設 backend/predictions_history.json")
+    parser.add_argument("--output", default="backend/model_weights.json",
+                        help="要更新的權重檔，預設 backend/model_weights.json")
+    parser.add_argument("--dry-run", action="store_true", help="只印結果，不寫檔")
+    parser.add_argument("--refit-weights", action="store_true",
+                        help="完整重訓權重（需要特徵欄位與至少 50 場比賽）")
+    args = parser.parse_args(argv)
+
+    in_abs = os.path.abspath(args.input)
+    out_abs = os.path.abspath(args.output)
+    if in_abs == out_abs:
+        print("錯誤：輸入檔和輸出檔是同一個檔案，請分開指定（輸入是匯出的紀錄，輸出是權重檔）。")
+        return 2
+
+    rows = load_rows(args.input)
+    if not rows:
+        print(f"輸入檔裡沒有可用的已結算比賽：{args.input}")
+        print("請確認檔案是 App「預測紀錄」頁匯出的 JSON，或有 predictedHomeWinProb / actualHomeWin 欄位的 CSV。")
+        return 2
+    print(f"讀入 {len(rows)} 場已結算比賽（來源：{args.input}）")
+    if len(rows) < MIN_GAMES_WARNING:
+        print(f"警告：只有 {len(rows)} 場，少於建議的 {MIN_GAMES_WARNING} 場。")
+        print("下面的數字只能當作參考，千萬不要拿它當作正式重訓的依據；請先多累積幾週的預測紀錄。")
+
+    before = metrics(rows)
+    print(f"校準前：準確率 {before['accuracy']}，Brier {before['brierScore']}，logLoss {before['logLoss']}")
+
+    weights_data = load_weights_file(args.output)
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "+00:00")
+    refit_done = False
+
+    if args.refit_weights:
+        missing = [c for c in FEATURE_COLUMNS if not any(c in r for r in rows)]
+        if len(rows) < MIN_GAMES_REFIT or missing:
+            print("--refit-weights 無法執行：", end="")
+            reasons = []
+            if len(rows) < MIN_GAMES_REFIT:
+                reasons.append(f"只有 {len(rows)} 場，需要至少 {MIN_GAMES_REFIT} 場")
+            if missing:
+                reasons.append(f"缺少特徵欄位：{', '.join(missing)}")
+            print("；".join(reasons) + "。")
+            print("改為只做 Platt scaling 校準（原始權重不動）。")
+        else:
+            # 80/20 切分評估：前 80% 訓練，後 20% 驗證（依日期排序，避免未來資料洩漏）。
+            ordered = sorted(rows, key=lambda r: str(r.get("date", "")))
+            split = max(1, int(len(ordered) * 0.8))
+            train_rows, test_rows = ordered[:split], ordered[split:]
+            xs = [
+                [1.0, r["netDiff"], r["homeB2B"], r["awayB2B"], r["momentumDiff"], r["efgDiff"]]
+                for r in train_rows
+            ]
+            ys = [r["y"] for r in train_rows]
+            coef = fit_logistic(xs, ys, lr=0.1, iters=3000)
+            new_weights = {
+                "homeCourtAdvantage": round(coef[0], 4),
+                "netRatingWeight": round(coef[1], 4),
+                "homeB2BPenalty": round(coef[2], 4),
+                "awayB2BPenalty": round(coef[3], 4),
+                "momentumWeight": round(coef[4], 4),
+                "efgWeight": round(coef[5], 4),
+                "gameStdDev": weights_data.get("weights", {}).get("gameStdDev", 11.5),
+            }
+            test_probs = [sigmoid(sum(c * v for c, v in zip(coef, [1.0, r["netDiff"], r["homeB2B"], r["awayB2B"], r["momentumDiff"], r["efgDiff"]]))) for r in test_rows]
+            test_m = metrics(test_rows, test_probs)
+            print(f"重訓完成（訓練 {len(train_rows)} 場，驗證 {len(test_rows)} 場）：")
+            print(f"  新權重：{json.dumps(new_weights, ensure_ascii=False)}")
+            print(f"  驗證集：準確率 {test_m['accuracy']}，Brier {test_m['brierScore']}，logLoss {test_m['logLoss']}")
+            print("  注意：gameStdDev 不由邏輯斯迴歸估計，沿用舊值。")
+            weights_data["weights"] = new_weights
+            weights_data["trainedAt"] = now
+            weights_data["metrics"] = {
+                "accuracy": test_m["accuracy"],
+                "brierScore": test_m["brierScore"],
+                "logLoss": test_m["logLoss"],
+            }
+            weights_data["metricsNote"] = (
+                f"重訓後在 {len(test_rows)} 場驗證集上的指標（訓練集 {len(train_rows)} 場）；"
+                "原始 2701 場的指標請見 git 歷史。"
+            )
+            weights_data["trainingDataGames"] = len(rows)
+            refit_done = True
+
+    # Platt scaling 校準（預設一定做；重訓後也再做一次校準）。
+    a, b = fit_platt(rows)
+    calibrated_probs = [sigmoid(a + b * math.log(clamp_prob(r["p"]) / (1 - clamp_prob(r["p"])))) for r in rows]
+    after = metrics(rows, calibrated_probs)
+    print(f"Platt scaling 校準參數：a={a}，b={b}（b>1 代表原模型太保守，b<1 代表太自信）")
+    print(f"校準後（同一批 {len(rows)} 場，僅供參考，樂觀估計）：準確率 {after['accuracy']}，Brier {after['brierScore']}，logLoss {after['logLoss']}")
+    if after["brierScore"] is not None and before["brierScore"] is not None and after["brierScore"] >= before["brierScore"]:
+        print("提醒：校準後 Brier 沒有變好，代表這批資料不太需要校準，或資料太少；可以先不套用。")
+
+    weights_data["calibration"] = {"a": a, "b": b}
+    weights_data["calibratedAt"] = now
+    weights_data["calibrationMetrics"] = {"before": before, "after": after}
+    weights_data["calibrationGames"] = len(rows)
+    weights_data["calibrationSource"] = os.path.basename(args.input)
+    if not refit_done:
+        print("原始權重未變動，只新增 / 更新 calibration 欄位。")
+
+    if args.dry_run:
+        print("--dry-run：沒有寫入任何檔案。")
+        return 0
+
+    atomic_write_json(args.output, weights_data)
+    print(f"已寫入：{args.output}")
+    print("下一步：同步權重到前端：cp backend/model_weights.json src/data/model_weights.json")
+    print("再跑 npm run build 與 npm run test 確認。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
