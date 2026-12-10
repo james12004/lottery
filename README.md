@@ -99,31 +99,37 @@ npm.cmd run build
 npm.cmd run test
 ```
 
-### 在你的電腦上跑訓練
+### 校準：讓模型不要太自信或太保守
+
+預設的訓練不是「重訓權重」，而是「校準」：用已結算的比賽學一個 Platt scaling 校準（`a + b * logit(p)`），修正模型太自信或太保守的問題。校準結果存在權重檔的 `calibration` 欄位，前端下次開啟自動套用，原始權重不會動。
 
 前置需求：Python 3（不需額外套件，只用標準函式庫）。
 
+在專案資料夾裡開 cmd，一行一行打：
+
 ```bat
-:: 1. 先在 App「預測紀錄」頁按「匯出 JSON（給 train.py）」，存成 predictions-history.json
-:: 2. 只看結果，不寫檔：
+:: 第 1 步：在 App「預測紀錄」頁按「匯出 JSON（給 train.py）」，存成 predictions-history.json
+:: 第 2 步：只看結果，不寫檔
 python backend\train.py --input predictions-history.json --dry-run
 
-:: 3. 真的更新權重檔（只新增 / 更新 calibration 欄位，原始權重不動）：
+:: 第 3 步：結果合理，再真的更新權重檔（只新增 / 更新 calibration 欄位，原始權重不動）
 python backend\train.py --input predictions-history.json --output backend\model_weights.json
 
-:: 4. 同步到前端並檢查：
+:: 第 4 步：同步到前端並檢查
 copy backend\model_weights.json src\data\model_weights.json
 npm.cmd run build
 npm.cmd run test
 ```
 
-預設是「校準」而非「重訓」：用已結算的比賽學一個 Platt scaling 校準（`a + b * logit(p)`），修正模型太自信或太保守的問題。校準結果存在權重檔的 `calibration` 欄位，前端下次開啟自動套用。
+### 完整重訓權重（需要更多資料）
 
-完整重訓權重（`--refit-weights`）需要 CSV 提供特徵欄位（`netDiff,homeB2B,awayB2B,momentumDiff,efgDiff`）且至少 50 場已結算比賽；資料不夠時腳本會明確拒絕並改做校準，不會假裝重訓成功。
+完整重訓權重（`--refit-weights`）需要 CSV 提供特徵欄位（`netDiff,homeB2B,awayB2B,momentumDiff,efgDiff`）且至少 50 場已結算比賽；資料不夠時腳本會明確拒絕並改做校準，不會假裝重訓成功：
 
 ```bat
 python backend\train.py --input data.csv --refit-weights
 ```
+
+完整重訓的詳細步驟在下面「持續學習」一節：第 2 步換起始權重、第 3 步手動重訓循環。
 
 ### 範例資料（只能測腳本，不能當正式訓練）
 
@@ -140,9 +146,145 @@ python backend\train.py --input backend\sample_training_data.csv --dry-run
 這個 App 的模型不是「訓一次就定型」：它會一場一場學，也會定期整批重訓。
 但要先講清楚——**它學得動，但進步很慢**。單場 NBA 的準確率天花板大約
 68–70%，現在約 64–65%；持續學習一季大約只能把 Brier 改善 0.002–0.005。
-如果跑完回測發現沒進步，那是正常結果，不是壞掉（見「回測報告」一節）。
+如果跑完回測發現沒進步，那是正常結果，不是壞掉（見下面第 1 步）。
 
-### 三個機制（都沒有排程，全部由「打開 App」或「你手動」觸發）
+### 整體是三步
+
+1. **先檢查「一場一場學」有沒有用**：跑一次完整回測，一個指令，約兩分鐘。
+2. **再換起始權重**：用全部三季 2802 場比賽重新訓一組權重，取代 2026-12-06 那組舊的。
+3. **之後 App 每天自動學**：大約每 100 場新比賽，再手動做一次完整重訓。
+
+下面照順序做。需要判斷的地方，不用自己對門檻——把跑出來的結果貼給 Muse 看。
+
+### 第 0 步：先把最新程式抓下來
+
+開始之前，先確認你電腦上的程式是最新的。在專案資料夾裡開 cmd，跑：
+
+```bat
+git pull
+```
+
+### 第 1 步：跑完整回測（確認線上學習有沒有用）
+
+第一次使用前，先跑一次完整回測，確認線上學習在你的數據上有沒有增益。
+在專案資料夾裡開 cmd，跑：
+
+```bat
+python backend\sequential_backtest.py --base-weights pr5 --json-out backend\backtest_full_336.json
+```
+
+跑 336 場（2026-10-20 ～ 2026-12-06），約 2 分鐘。跑完會印一張表：η × ρ 九組比較、固定權重對照組、關機補學模擬、第 100／200 場的重訓模擬，以及 go／no-go 結論。
+
+重點看最後 100 場的 Brier：學習版比固定權重好至少 0.005 且 logLoss 不變差，才算有增益；否則結論是「無增益」，線上學習預設用最小 η（0.01）或關閉微調、只保留手動重訓。把跑出來的結果貼給 Muse，由 Muse 判斷要不要繼續。
+
+跑完把數字填進 `backend/CONTINUOUS_LEARNING_BACKTEST_REPORT.md` 的「完整回測結果」表格（雲端只跑過 100 場切片，數字在同一份報告裡）。
+
+### 第 2 步：換起始權重（只做一次）
+
+把 2026-12-06 的舊權重，換成用全部三季歷史數據重訓的起始權重。
+詳細程序與驗證表見 `backend/CONTINUOUS_LEARNING_STARTING_WEIGHTS.md`。
+
+先驗證。在專案資料夾裡開 cmd，一行一行打：
+
+```bat
+:: 先驗證：用 2460 場訓、336 場測，確認沒有退步
+python backend\train.py --refit-weights --fit-on-all --input backend\historical_features_train.csv --output %TEMP%\starting_candidate.json
+python backend\evaluate_weights.py --test backend\historical_features_test.csv --old-weights backend\model_weights.json --new-weights %TEMP%\starting_candidate.json
+```
+
+驗證的數字貼給 Muse，看要不要採用。沒問題的話，再用全部三季數據訓出最終起始權重：
+
+```bat
+:: 用全部三季數據（2802 場）訓出最終起始權重，寫入正式權重檔
+python backend\train.py --refit-weights --fit-on-all --input backend\historical_features_all.csv --output backend\model_weights.json
+copy backend\model_weights.json src\data\model_weights.json
+```
+
+最後確認，兩個都通過就好：
+
+```bat
+npm.cmd run build
+npm.cmd run test
+```
+
+- `train.py` 會自動寫入 `trainingMode: "continuous-learning-base-v1"` 與
+  `baseVersion: "cl-base-<當天日期>"`；換版後瀏覽器的 delta 會自動歸零。
+- 動量權重符號翻轉（重訓 −0.62 vs 舊 +1.53）是 netDiff 與 efgDiff 高度相關
+  （0.658）造成的共線性現象，不是 bug；看整體指標，不要單看符號。
+  完整說明見 `backend/CONTINUOUS_LEARNING_STARTING_WEIGHTS.md`。
+
+### 第 3 步：手動重訓循環（約累積 100 場新比賽做一次，現在不用做）
+
+**第 1 步：備份（每次重訓前都要做）**
+
+在 App「預測紀錄」頁按「匯出 JSON」，存成 `predictions_history.json`
+（建議檔名加上日期，例如 `predictions_history_2026-12-20.json`）。
+每月至少備份一次，即使不重訓也要備份。
+
+**第 2 步：先看 dry-run（第一次跑建議先這樣）**
+
+在專案資料夾裡開 cmd，跑：
+
+```bat
+python backend\refit_cycle.py --history-json predictions_history.json --dry-run
+```
+
+`--dry-run` 會跑完整流程、印出建議與驗證對照，但不寫權重檔、不寫報告。
+確認數字合理後，去掉 `--dry-run` 再跑一次。
+
+**第 3 步：正式跑**
+
+```bat
+python backend\refit_cycle.py --history-json predictions_history.json
+```
+
+腳本會一步一步做，你只要看它印出的訊息：
+
+1. 先算「自上次重訓以來累積了幾場新比賽」——未達約 100 場時會提醒你
+   先等等並停止；真的要現在做請加 `--force`。
+2. 把匯出的 JSON 轉成 CSV（待結算、無特徵值、重複的比賽會跳過並印出統計），
+   與全部歷史數據合併；驗證窗取最近 100 場結算比賽，剩下的當訓練集。
+3. 三種變體各跑一次重訓：(a) 全部數據、(b) 只用最近兩季、
+   (c) 時間衰減加權（半衰期 90 天）。只有 (b) 或 (c) 在驗證窗上
+   Brier 和 logLoss 都明顯贏過 (a)（Brier 好至少 0.005）才考慮換。
+4. 採用判斷：候選權重必須在驗證窗上 Brier 和 logLoss 都贏過
+   「目前的線上權重」（基礎＋delta，腳本會先用匯出檔重播還原），才採用。
+5. 採用時：寫入 `backend/model_weights.json` 與 `src/data/model_weights.json`，
+   並在 `backend/CONTINUOUS_LEARNING_REPORT.md` 追加一筆紀錄；
+   不採用時：正式權重檔不動，只寫報告。
+
+**第 4 步：採用後要做的事**
+
+在專案資料夾裡開 cmd，跑：
+
+```bat
+npm.cmd run build
+npm.cmd run test
+```
+
+兩個都通過後，把權重檔的變更開一個 PR，由你合併。
+合併後，前端下次開啟讀到新 `baseVersion`，線上的 delta 會自動歸零重學。
+不採用時什麼都不用做，線上學習繼續微調，下次累積夠了再重訓。
+
+**補回漏掉的比賽（--extra-csv）**
+
+電腦關機期間沒留下預測紀錄的比賽，可以用 Kaggle 補回特徵檔：
+
+```bat
+:: 1. 下載 Kaggle 資料集 eoinamoore/historical-nba-data-and-player-box-scores
+::    裡面的 Games.csv 與 TeamStatistics.csv
+:: 2. 重建特徵，輸出到暫存目錄（不要直接輸出到 backend，會蓋掉 repo 裡的歷史檔）
+python backend\build_historical_features.py --games Games.csv --team-stats TeamStatistics.csv --out-dir %TEMP%\backfill
+:: 3. 重訓時用 --extra-csv 補進去（與現有資料重複的比賽會自動去重）
+python backend\refit_cycle.py --history-json predictions_history.json --extra-csv %TEMP%\backfill\historical_features_all.csv
+```
+
+限制：Kaggle 約一天延遲、夜間更新偶爾不穩；補資料時記錄快照日期
+（`build_historical_features.py` 會寫進 CSV 的 `snapshotDate` 欄位）。
+補回的比賽只有特徵值與結果，沒有 App 預測當下的其他資訊，
+只能進重訓，不能還原當時的線上學習。
+
+### 學習是怎麼發生的（背景）
 
 你的電腦不是 24 小時開著，所以這套系統完全沒有排程或背景工作。
 學習只在三個時機發生：
@@ -183,121 +325,11 @@ python backend\train.py --input backend\sample_training_data.csv --dry-run
 - 唯一損失：關機期間打完的比賽，App 沒開著就沒留下「賽前預測紀錄」，
   沒有特徵值就不能進重訓（只能做 Platt 校準）。
   漏掉的比賽可以用 `backend/build_historical_features.py` 從 Kaggle 補回
-  （見下方「補回漏掉的比賽」），但 Kaggle 約有一天延遲、夜間更新偶爾不穩，
+  （見上方「補回漏掉的比賽」），但 Kaggle 約有一天延遲、夜間更新偶爾不穩，
   補資料時要記錄快照日期。
 - 歷史特徵 CSV 只到 2026 年 12 月 6 日（`backend/historical_features_all.csv`
   另有 6 場 12/7–8 的比賽），ESPN 只提供近期數據，已經打完的比賽
   重建不出特徵值；新比賽的累積從「預測紀錄開始存特徵值」的那天起算。
-
-### 操作 1：跑完整回測（確認線上學習有沒有用）
-
-第一次使用前，先跑一次完整回測，確認線上學習在你的數據上有沒有增益：
-
-```bat
-python backend\sequential_backtest.py --base-weights pr5 --json-out backend\backtest_full_336.json
-```
-
-- 跑 336 場（2026-10-20 ～ 2026-12-06），約 2 分鐘。
-- 腳本會印出：η × ρ 九組比較、固定權重對照組、關機補學模擬、
-  第 100／200 場的重訓模擬，以及 go／no-go 結論。
-- 判斷標準：線上學習在「最後 100 場」Brier 比固定權重好至少 0.005
-  且 logLoss 不變差，才算有增益；否則結論是「無增益」，
-  線上學習預設用最小 η（0.01）或關閉微調、只保留手動重訓。
-- 跑完把數字填進 `backend/CONTINUOUS_LEARNING_BACKTEST_REPORT.md`
-  的「完整回測結果」表格（雲端只跑過 100 場切片，數字在同一份報告裡）。
-
-### 操作 2：換起始權重（只做一次）
-
-把 2026-12-06 的舊權重，換成用全部三季歷史數據重訓的起始權重。
-詳細程序與驗證表見 `backend/CONTINUOUS_LEARNING_STARTING_WEIGHTS.md`，
-步驟摘要：
-
-```bat
-:: 第 1 步：時間切分驗證（2460 場訓、336 場測，確認沒有退步）
-python backend\train.py --refit-weights --fit-on-all --input backend\historical_features_train.csv --output %TEMP%\starting_candidate.json
-python backend\evaluate_weights.py --test backend\historical_features_test.csv --old-weights backend\model_weights.json --new-weights %TEMP%\starting_candidate.json
-
-:: 第 2 步：用全部三季數據（2802 場）訓出最終起始權重，寫入正式權重檔
-python backend\train.py --refit-weights --fit-on-all --input backend\historical_features_all.csv --output backend\model_weights.json
-copy backend\model_weights.json src\data\model_weights.json
-
-:: 第 3 步：確認與提交
-npm.cmd run build
-npm.cmd run test
-```
-
-- `train.py` 會自動寫入 `trainingMode: "continuous-learning-base-v1"` 與
-  `baseVersion: "cl-base-<當天日期>"`；換版後瀏覽器的 delta 會自動歸零。
-- 動量權重符號翻轉（重訓 −0.62 vs 舊 +1.53）是 netDiff 與 efgDiff 高度相關
-  （0.658）造成的共線性現象，不是 bug；看整體指標，不要單看符號。
-  完整說明見 `backend/CONTINUOUS_LEARNING_STARTING_WEIGHTS.md`。
-
-### 操作 3：手動重訓循環（約累積 100 場新比賽做一次）
-
-**步驟 0：備份（每次重訓前都要做）**
-
-在 App「預測紀錄」頁按「匯出 JSON」，存成 `predictions_history.json`
-（建議檔名加上日期，例如 `predictions_history_2026-12-20.json`）。
-每月至少備份一次，即使不重訓也要備份。
-
-**步驟 1：跑重訓腳本**
-
-```bat
-python backend\refit_cycle.py --history-json predictions_history.json
-```
-
-腳本會一步一步做，你只要看它印出的訊息：
-
-1. 先算「自上次重訓以來累積了幾場新比賽」——未達約 100 場時會提醒你
-   先等等並停止；真的要現在做請加 `--force`。
-2. 把匯出的 JSON 轉成 CSV（待結算、無特徵值、重複的比賽會跳過並印出統計），
-   與全部歷史數據合併；驗證窗取最近 100 場結算比賽，剩下的當訓練集。
-3. 三種變體各跑一次重訓：(a) 全部數據、(b) 只用最近兩季、
-   (c) 時間衰減加權（半衰期 90 天）。只有 (b) 或 (c) 在驗證窗上
-   Brier 和 logLoss 都明顯贏過 (a)（Brier 好至少 0.005）才考慮換。
-4. 採用判斷：候選權重必須在驗證窗上 Brier 和 logLoss 都贏過
-   「目前的線上權重」（基礎＋delta，腳本會先用匯出檔重播還原），才採用。
-5. 採用時：寫入 `backend/model_weights.json` 與 `src/data/model_weights.json`，
-   並在 `backend/CONTINUOUS_LEARNING_REPORT.md` 追加一筆紀錄；
-   不採用時：正式權重檔不動，只寫報告。
-
-**步驟 2：先看 dry-run（第一次跑建議先這樣）**
-
-```bat
-python backend\refit_cycle.py --history-json predictions_history.json --dry-run
-```
-
-`--dry-run` 會跑完整流程、印出建議與驗證對照，但不寫權重檔、不寫報告。
-確認數字合理後，去掉 `--dry-run` 再跑一次。
-
-**步驟 3：採用後要做的事**
-
-```bat
-npm.cmd run build
-npm.cmd run test
-```
-
-兩個都通過後，把權重檔的變更開一個 PR，由你合併。
-合併後，前端下次開啟讀到新 `baseVersion`，線上的 delta 會自動歸零重學。
-不採用時什麼都不用做，線上學習繼續微調，下次累積夠了再重訓。
-
-**補回漏掉的比賽（--extra-csv）**
-
-電腦關機期間沒留下預測紀錄的比賽，可以用 Kaggle 補回特徵檔：
-
-```bat
-:: 1. 下載 Kaggle 資料集 eoinamoore/historical-nba-data-and-player-box-scores
-::    裡面的 Games.csv 與 TeamStatistics.csv
-:: 2. 重建特徵，輸出到暫存目錄（不要直接輸出到 backend，會蓋掉 repo 裡的歷史檔）
-python backend\build_historical_features.py --games Games.csv --team-stats TeamStatistics.csv --out-dir %TEMP%\backfill
-:: 3. 重訓時用 --extra-csv 補進去（與現有資料重複的比賽會自動去重）
-python backend\refit_cycle.py --history-json predictions_history.json --extra-csv %TEMP%\backfill\historical_features_all.csv
-```
-
-限制：Kaggle 約一天延遲、夜間更新偶爾不穩；補資料時記錄快照日期
-（`build_historical_features.py` 會寫進 CSV 的 `snapshotDate` 欄位）。
-補回的比賽只有特徵值與結果，沒有 App 預測當下的其他資訊，
-只能進重訓，不能還原當時的線上學習。
 
 ### 備份與還原
 
