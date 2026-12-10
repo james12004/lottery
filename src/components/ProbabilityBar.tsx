@@ -6,7 +6,8 @@ interface ProbabilityBarProps {
   homeTeam: NBATeam;
   awayWinProb: number;
   homeWinProb: number;
-  subtitle?: string;
+  /** One fact per line, e.g. ["預測讓分：…", "預測總分：…"]. Always visible. */
+  detailLines?: string[];
 }
 
 export const ProbabilityBar: React.FC<ProbabilityBarProps> = ({
@@ -14,7 +15,7 @@ export const ProbabilityBar: React.FC<ProbabilityBarProps> = ({
   homeTeam,
   awayWinProb,
   homeWinProb,
-  subtitle,
+  detailLines,
 }) => {
   const awayPct = (awayWinProb * 100).toFixed(1);
   const homePct = (homeWinProb * 100).toFixed(1);
@@ -39,12 +40,6 @@ export const ProbabilityBar: React.FC<ProbabilityBarProps> = ({
             {awayPct}%
           </div>
         </div>
-
-        {subtitle && (
-          <div className="hidden rounded-full border border-slate-700/80 bg-slate-800/80 px-3 py-1 text-xs font-medium text-slate-300 sm:block">
-            {subtitle}
-          </div>
-        )}
 
         <div className="text-right">
           <div className="flex items-center justify-end gap-2">
@@ -84,8 +79,12 @@ export const ProbabilityBar: React.FC<ProbabilityBarProps> = ({
         <div className="absolute left-1/2 top-0 h-full w-0.5 -translate-x-1/2 bg-white/40" />
       </div>
 
-      {subtitle && (
-        <div className="mt-2.5 text-center text-xs text-slate-400 sm:hidden">{subtitle}</div>
+      {detailLines && detailLines.length > 0 && (
+        <div className="mt-2.5 space-y-0.5 text-center text-xs text-slate-400">
+          {detailLines.map((line) => (
+            <div key={line}>{line}</div>
+          ))}
+        </div>
       )}
     </div>
   );

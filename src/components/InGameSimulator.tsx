@@ -67,7 +67,7 @@ export const InGameSimulator: React.FC<InGameSimulatorProps> = ({
   onSyncFromLiveGame,
   onResetSimulator,
 }) => {
-  const [showWhatIf, setShowWhatIf] = useState(false);
+  const [showWhatIf, setShowWhatIf] = useState(true);
 
   const clockLabel = formatClock(minutesRemaining, isOvertime);
   const diff = homeScore - awayScore;
@@ -105,7 +105,10 @@ export const InGameSimulator: React.FC<InGameSimulatorProps> = ({
         homeTeam={homeTeam}
         awayWinProb={analysis.homeWinProb === 1 ? 0 : analysis.awayWinProb}
         homeWinProb={analysis.homeWinProb}
-        subtitle={`${clockLabel} ｜ ${diffLabel} ｜ 賽前讓分基準 ${preGameSpread >= 0 ? '+' : ''}${preGameSpread.toFixed(1)}`}
+        detailLines={[
+          `${clockLabel} ｜ ${diffLabel}`,
+          `賽前讓分基準 ${preGameSpread >= 0 ? '+' : ''}${preGameSpread.toFixed(1)}`,
+        ]}
       />
 
       {/* Situational Alerts */}
@@ -139,15 +142,24 @@ export const InGameSimulator: React.FC<InGameSimulatorProps> = ({
               <Radio className="h-4 w-4 text-rose-400" />
               <h2 className="text-base font-bold text-white">即時賽況與比分</h2>
             </div>
-            <div className="flex items-center gap-2">
-              {syncedLiveGame && (
-                <button
-                  type="button"
-                  onClick={onSyncFromLiveGame}
-                  className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
-                >
-                  同步 ESPN 即時比分
-                </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onSyncFromLiveGame}
+                disabled={!syncedLiveGame}
+                title={
+                  syncedLiveGame
+                    ? '把上方選取比賽的 ESPN 即時比分帶入模擬器'
+                    : '目前沒有選取進行中的比賽，所以無法同步'
+                }
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-emerald-500/10"
+              >
+                同步 ESPN 即時比分
+              </button>
+              {!syncedLiveGame && (
+                <span className="text-[11px] text-slate-500">
+                  尚未選取進行中的比賽
+                </span>
               )}
               <button
                 type="button"
@@ -202,6 +214,17 @@ export const InGameSimulator: React.FC<InGameSimulatorProps> = ({
               <div className="grid grid-cols-2 gap-3 text-center">
                 <div className="space-y-1.5">
                   <div className="text-[11px] text-slate-400">{awayTeam.id} 得分調整</div>
+                  <input
+                    type="number"
+                    min={0}
+                    value={awayScore}
+                    aria-label={`${awayTeam.nameZh}目前得分，直接輸入數字`}
+                    onChange={(e) => {
+                      const v = Math.floor(Number(e.target.value));
+                      onChangeAwayScore(Number.isNaN(v) ? 0 : Math.max(0, v));
+                    }}
+                    className="mx-auto block w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-lg font-bold text-white outline-none focus:border-amber-400"
+                  />
                   <div className="flex justify-center gap-1.5">
                     {[-1, 1, 2, 3].map((delta) => (
                       <button
@@ -218,6 +241,17 @@ export const InGameSimulator: React.FC<InGameSimulatorProps> = ({
 
                 <div className="space-y-1.5">
                   <div className="text-[11px] text-slate-400">{homeTeam.id} 得分調整</div>
+                  <input
+                    type="number"
+                    min={0}
+                    value={homeScore}
+                    aria-label={`${homeTeam.nameZh}目前得分，直接輸入數字`}
+                    onChange={(e) => {
+                      const v = Math.floor(Number(e.target.value));
+                      onChangeHomeScore(Number.isNaN(v) ? 0 : Math.max(0, v));
+                    }}
+                    className="mx-auto block w-20 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-center font-mono text-lg font-bold text-amber-400 outline-none focus:border-amber-400"
+                  />
                   <div className="flex justify-center gap-1.5">
                     {[-1, 1, 2, 3].map((delta) => (
                       <button
@@ -255,15 +289,27 @@ export const InGameSimulator: React.FC<InGameSimulatorProps> = ({
                     </button>
                   ))}
                 </div>
+                <div className="mb-1 flex justify-between text-[11px] text-slate-400">
+                  <span>← 開賽</span>
+                  <span>終場 →</span>
+                </div>
                 <input
                   type="range"
                   min={0}
                   max={isOvertime ? 5 : 48}
                   step={0.5}
-                  value={Math.min(isOvertime ? 5 : 48, minutesRemaining)}
-                  onChange={(e) => onChangeMinutesRemaining(parseFloat(e.target.value))}
+                  aria-label="比賽進行時間，左邊是開賽，右邊是終場"
+                  value={
+                    isOvertime
+                      ? 5 - Math.min(5, minutesRemaining)
+                      : 48 - Math.min(48, minutesRemaining)
+                  }
+                  onChange={(e) =>
+                    onChangeMinutesRemaining(
+                      (isOvertime ? 5 : 48) - parseFloat(e.target.value),
+                    )
+                  }
                   className="w-full accent-amber-400"
-                  style={{ direction: 'rtl' }}
                 />
               </div>
             </div>

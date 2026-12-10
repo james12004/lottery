@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BarChart3, Radio, Trophy } from 'lucide-react';
+import { BarChart3, Radio, Trophy, X } from 'lucide-react';
 import { NBA_TEAMS, TEAM_BY_ID, resolveTeamByAbbr, type NBATeam } from './data/teams';
 import {
   calculateInGameWinProb,
@@ -38,6 +38,13 @@ export function App() {
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
   const [hasInitializedSelection, setHasInitializedSelection] = useState(false);
+
+  // Notice shown when a game is picked from the scoreboard strip.
+  // Picking a game only selects it — it never silently switches tabs.
+  const [selectionNotice, setSelectionNotice] = useState<{
+    text: string;
+    gameStatus: 'pre' | 'in' | 'post';
+  } | null>(null);
 
   // Teams
   const [awayTeam, setAwayTeam] = useState<NBATeam>(TEAM_BY_ID['LAL'] ?? NBA_TEAMS[0]);
@@ -108,6 +115,19 @@ export function App() {
     () => games.find((g) => g.id === selectedGameId) ?? null,
     [games, selectedGameId]
   );
+
+  // Teams playing in one of today's loaded games — the team picker
+  // lists them first so the user usually finds their game right away.
+  const todayTeamIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const g of games) {
+      const a = resolveTeamByAbbr(g.away.espnAbbr);
+      const h = resolveTeamByAbbr(g.home.espnAbbr);
+      if (a) ids.add(a.id);
+      if (h) ids.add(h.id);
+    }
+    return ids;
+  }, [games]);
 
   // Pre-compute Pre-Game Win Probabilities for every game card in the top bar
   const predictionsByGameId = useMemo<Record<string, GameCardPrediction>>(() => {
@@ -192,14 +212,25 @@ export function App() {
       setHomeScore(game.home.score);
       setIsOvertime(game.period > 4);
       setMinutesRemaining(game.minutesRemaining);
-      setActiveTab('live');
     } else {
       setAwayScore(0);
       setHomeScore(0);
       setIsOvertime(false);
       setMinutesRemaining(48);
-      setActiveTab('pregame');
     }
+    // Selecting a game never switches tabs on its own. Tell the user
+    // what was selected and let them choose where to look next.
+    const matchup =
+      resolvedAway && resolvedHome
+        ? `${resolvedAway.nameZh} vs ${resolvedHome.nameZh}`
+        : '這場比賽';
+    setSelectionNotice({
+      text:
+        game.statusState === 'pre'
+          ? `已選取 ${matchup}（尚未開賽）。下方是這場的賽前預測，也可以切到「即時賽況勝率」等開賽後追蹤。`
+          : `已選取 ${matchup}。比分已同步到即時模擬器，切到「即時賽況勝率」就能看到即時勝率。`,
+      gameStatus: game.statusState,
+    });
   }, []);
 
   const preGameAnalysis = useMemo(
@@ -325,21 +356,57 @@ export function App() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 py-6">
+        {selectionNotice && (
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+            <span>{selectionNotice.text}</span>
+            <span className="flex items-center gap-2">
+              {selectionNotice.gameStatus === 'pre' ? (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('pregame')}
+                  className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
+                >
+                  查看賽前預測
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('live')}
+                  className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
+                >
+                  查看即時勝率 →
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setSelectionNotice(null)}
+                aria-label="關閉提示"
+                title="關閉提示"
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-amber-300 transition hover:bg-amber-500/20 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </span>
+          </div>
+        )}
         {activeTab === 'pregame' ? (
           <PreGameView
             awayTeam={awayTeam}
             homeTeam={homeTeam}
             onChangeAwayTeam={(t) => {
               setSelectedGameId(null);
+              setSelectionNotice(null);
               setIsManualOverride(false);
               setAwayTeam(t);
             }}
             onChangeHomeTeam={(t) => {
               setSelectedGameId(null);
+              setSelectionNotice(null);
               setIsManualOverride(false);
               setHomeTeam(t);
             }}
             onSwapTeams={handleSwapTeams}
+            todayTeamIds={todayTeamIds}
             isNeutralSite={isNeutralSite}
             onChangeNeutralSite={(v) => {
               enterManualOverride();

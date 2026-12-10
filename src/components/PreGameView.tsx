@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   BatteryCharging,
@@ -10,13 +10,14 @@ import {
   Sparkles,
   TrendingUp,
 } from 'lucide-react';
-import { NBA_TEAMS, type NBATeam } from '../data/teams';
+import { type NBATeam } from '../data/teams';
 import type {
   PreGameAnalysis,
   RestStatus,
 } from '../lib/probability/situationalModel';
 import type { TeamInjuryReport } from '../services/espnApi';
 import { ProbabilityBar } from './ProbabilityBar';
+import { TeamPicker } from './TeamPicker';
 
 interface PreGameViewProps {
   awayTeam: NBATeam;
@@ -24,6 +25,7 @@ interface PreGameViewProps {
   onChangeAwayTeam: (team: NBATeam) => void;
   onChangeHomeTeam: (team: NBATeam) => void;
   onSwapTeams: () => void;
+  todayTeamIds: ReadonlySet<string>;
   isNeutralSite: boolean;
   onChangeNeutralSite: (val: boolean) => void;
   awayRestStatus: RestStatus;
@@ -66,6 +68,7 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
   onChangeAwayTeam,
   onChangeHomeTeam,
   onSwapTeams,
+  todayTeamIds,
   isNeutralSite,
   onChangeNeutralSite,
   awayRestStatus,
@@ -88,6 +91,20 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
   onGoToLiveSimulator,
 }) => {
   const [showManualOverride, setShowManualOverride] = useState(false);
+
+  // Show an explicit "just switched to manual" note the first time the
+  // mode flips, so the change is never silent.
+  const [justSwitchedToManual, setJustSwitchedToManual] = useState(false);
+  const prevManualRef = useRef(false);
+  useEffect(() => {
+    if (isManualOverride && !prevManualRef.current) {
+      setJustSwitchedToManual(true);
+    }
+    if (!isManualOverride) {
+      setJustSwitchedToManual(false);
+    }
+    prevManualRef.current = isManualOverride;
+  }, [isManualOverride]);
 
   const spreadText =
     analysis.projectedSpread >= 0
@@ -150,62 +167,79 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
         homeTeam={homeTeam}
         awayWinProb={analysis.awayWinProb}
         homeWinProb={analysis.homeWinProb}
-        subtitle={`預測讓分：${spreadText} ｜ 預測總分：${analysis.projectedTotal.toFixed(1)} (${analysis.projectedAwayScore.toFixed(0)} - ${analysis.projectedHomeScore.toFixed(0)})`}
+        detailLines={[
+          `預測讓分：${spreadText}`,
+          `預測總分：${analysis.projectedTotal.toFixed(1)}（${analysis.projectedAwayScore.toFixed(0)} - ${analysis.projectedHomeScore.toFixed(0)}）`,
+        ]}
       />
 
-      {/* Team Selection + Swap */}
-      <div className="grid grid-cols-1 items-center gap-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 md:grid-cols-[1fr_auto_1fr]">
-        <div>
-          <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-            客隊 (Away)
-          </label>
-          <select
-            value={awayTeam.id}
-            onChange={(e) => {
-              const found = NBA_TEAMS.find((t) => t.id === e.target.value);
-              if (found) onChangeAwayTeam(found);
-            }}
-            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm font-medium text-white outline-none transition focus:border-amber-400"
+      {/* Auto / Manual status — always visible so the mode never changes silently */}
+      <div
+        className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm ${
+          isManualOverride
+            ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+            : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+        }`}
+      >
+        <span>
+          {isManualOverride ? (
+            <>
+              <strong>手動微調中</strong>
+              {justSwitchedToManual
+                ? ' — 你剛才改了設定，已從 ESPN 自動偵測切換為手動，自動偵測已暫停。'
+                : ' — 下面的體能、傷兵與場地設定是你手動指定的，ESPN 自動偵測已暫停。'}
+            </>
+          ) : (
+            <>
+              <strong>自動偵測中（ESPN）</strong>
+              {' — 體能與傷兵由 ESPN 自動帶入，你不用自己填。'}
+            </>
+          )}
+        </span>
+        {isManualOverride && (
+          <button
+            type="button"
+            onClick={onResetToAuto}
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
           >
-            {NBA_TEAMS.map((t) => (
-              <option key={t.id} value={t.id}>
-                [{t.conference === 'East' ? '東' : '西'}] {t.nameZh} ({t.id}) — Net{' '}
-                {(t.ortg - t.drtg >= 0 ? '+' : '') + (t.ortg - t.drtg).toFixed(1)}
-              </option>
-            ))}
-          </select>
-        </div>
+            <RotateCcw className="h-3 w-3" /> 恢復自動偵測
+          </button>
+        )}
+      </div>
+
+      {/* Team Selection + Swap */}
+      <div className="grid grid-cols-1 items-end gap-4 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 md:grid-cols-[1fr_auto_1fr]">
+        <TeamPicker
+          label="客隊 (Away)"
+          value={awayTeam}
+          onChange={onChangeAwayTeam}
+          todayTeamIds={todayTeamIds}
+          disabledId={homeTeam.id}
+          disabledNote="已選為主隊"
+        />
 
         <button
           type="button"
           onClick={onSwapTeams}
           title="主客隊互換"
-          className="mx-auto mt-4 flex h-10 w-10 items-center justify-center rounded-full border border-slate-700 bg-slate-800 text-slate-300 transition hover:border-amber-400 hover:text-amber-300"
+          className="mx-auto flex items-center gap-2 rounded-full border border-slate-700 bg-slate-800 px-4 py-2.5 text-xs font-bold text-slate-300 transition hover:border-amber-400 hover:text-amber-300"
         >
           <ArrowLeftRight className="h-4 w-4" />
+          互換主客
         </button>
 
-        <div>
-          <label className="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-            主隊 (Home)
-          </label>
-          <select
-            value={homeTeam.id}
-            onChange={(e) => {
-              const found = NBA_TEAMS.find((t) => t.id === e.target.value);
-              if (found) onChangeHomeTeam(found);
-            }}
-            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm font-medium text-white outline-none transition focus:border-amber-400"
-          >
-            {NBA_TEAMS.map((t) => (
-              <option key={t.id} value={t.id}>
-                [{t.conference === 'East' ? '東' : '西'}] {t.nameZh} ({t.id}) — Net{' '}
-                {(t.ortg - t.drtg >= 0 ? '+' : '') + (t.ortg - t.drtg).toFixed(1)}
-              </option>
-            ))}
-          </select>
-        </div>
+        <TeamPicker
+          label="主隊 (Home)"
+          value={homeTeam}
+          onChange={onChangeHomeTeam}
+          todayTeamIds={todayTeamIds}
+          disabledId={awayTeam.id}
+          disabledNote="已選為客隊"
+        />
       </div>
+      <p className="text-xs text-slate-500">
+        點球隊名稱可以搜尋中文、英文或縮寫；今日有比賽的球隊會排在最前面。
+      </p>
 
       {/* Two-Column: Auto-Detected Intelligence & Factor Breakdown */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
@@ -218,22 +252,13 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
-              {isManualOverride && (
-                <button
-                  type="button"
-                  onClick={onResetToAuto}
-                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
-                >
-                  <RotateCcw className="h-3 w-3" /> 恢復自動偵測
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => setShowManualOverride((v) => !v)}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-700"
               >
                 <SlidersHorizontal className="h-3 w-3" />
-                進階手動微調
+                假設調整（What-if）
                 {showManualOverride ? (
                   <ChevronUp className="h-3.5 w-3.5" />
                 ) : (
@@ -301,7 +326,7 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
           {/* Optional Collapsed Manual Override */}
           {showManualOverride && (
             <div className="space-y-3 rounded-xl border border-slate-700/80 bg-slate-950/80 p-4 text-xs">
-              <div className="font-semibold text-amber-300">進階手動微調（What-if 假設測試）</div>
+              <div className="font-semibold text-amber-300">假設調整（What-if 假設測試）</div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="mb-1 block text-slate-400">{awayTeam.nameZh} 體能覆寫</label>
@@ -336,63 +361,94 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <div className="mb-1 flex justify-between text-slate-400">
-                    <span>{awayTeam.nameZh} 傷兵影響分數</span>
-                    <span className="font-mono text-rose-300">{awayInjuryImpact.toFixed(1)}</span>
+                    <span>{awayTeam.nameZh} 傷兵影響程度</span>
+                    <span className="font-mono text-rose-300">
+                      {(-awayInjuryImpact).toFixed(1)} 分（0＝無影響）
+                    </span>
                   </div>
                   <input
                     type="range"
-                    min={-10}
-                    max={0}
+                    min={0}
+                    max={10}
                     step={0.5}
-                    value={awayInjuryImpact}
-                    onChange={(e) => onChangeAwayInjuryImpact(parseFloat(e.target.value))}
+                    value={Math.min(10, -awayInjuryImpact)}
+                    onChange={(e) =>
+                      onChangeAwayInjuryImpact(-parseFloat(e.target.value))
+                    }
                     className="w-full accent-rose-500"
                   />
+                  <div className="mt-0.5 flex justify-between text-[10px] text-slate-500">
+                    <span>0：全員健康</span>
+                    <span>10：影響最大</span>
+                  </div>
                 </div>
                 <div>
                   <div className="mb-1 flex justify-between text-slate-400">
-                    <span>{homeTeam.nameZh} 傷兵影響分數</span>
-                    <span className="font-mono text-rose-300">{homeInjuryImpact.toFixed(1)}</span>
+                    <span>{homeTeam.nameZh} 傷兵影響程度</span>
+                    <span className="font-mono text-rose-300">
+                      {(-homeInjuryImpact).toFixed(1)} 分（0＝無影響）
+                    </span>
                   </div>
                   <input
                     type="range"
-                    min={-10}
-                    max={0}
+                    min={0}
+                    max={10}
                     step={0.5}
-                    value={homeInjuryImpact}
-                    onChange={(e) => onChangeHomeInjuryImpact(parseFloat(e.target.value))}
+                    value={Math.min(10, -homeInjuryImpact)}
+                    onChange={(e) =>
+                      onChangeHomeInjuryImpact(-parseFloat(e.target.value))
+                    }
                     className="w-full accent-rose-500"
                   />
+                  <div className="mt-0.5 flex justify-between text-[10px] text-slate-500">
+                    <span>0：全員健康</span>
+                    <span>10：影響最大</span>
+                  </div>
                 </div>
               </div>
 
-              <div className="flex flex-wrap gap-4 pt-1">
-                <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+              <div className="space-y-2 pt-1">
+                <label className="flex cursor-pointer items-start gap-2 text-slate-300">
                   <input
                     type="checkbox"
                     checked={isNeutralSite}
                     onChange={(e) => onChangeNeutralSite(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 text-amber-500"
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-800 text-amber-500"
                   />
-                  中立場地
+                  <span>
+                    中立場地
+                    <span className="block text-[11px] text-slate-500">
+                      不在任一隊主場比賽，主場優勢不計。
+                    </span>
+                  </span>
                 </label>
-                <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                <label className="flex cursor-pointer items-start gap-2 text-slate-300">
                   <input
                     type="checkbox"
                     checked={enableFourFactors}
                     onChange={(e) => onChangeEnableFourFactors(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 text-amber-500"
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-800 text-amber-500"
                   />
-                  四因子風格對位
+                  <span>
+                    四因子風格對位
+                    <span className="block text-[11px] text-slate-500">
+                      比較兩隊投籃、失誤、籃板與罰球風格的對位優劣。
+                    </span>
+                  </span>
                 </label>
-                <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                <label className="flex cursor-pointer items-start gap-2 text-slate-300">
                   <input
                     type="checkbox"
                     checked={enableMomentum}
                     onChange={(e) => onChangeEnableMomentum(e.target.checked)}
-                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 text-amber-500"
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-800 text-amber-500"
                   />
-                  近 10 場狀態動能
+                  <span>
+                    近 10 場狀態動能
+                    <span className="block text-[11px] text-slate-500">
+                      把兩隊近 10 場的勝率與手感納入考量。
+                    </span>
+                  </span>
                 </label>
               </div>
             </div>
@@ -413,6 +469,9 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
               </span>
             </div>
 
+            <p className="mb-3 text-[11px] text-slate-400">
+              「+」代表對主隊有利，「−」代表對客隊有利；數字是這項因素讓主隊預期多贏或少贏的分數。
+            </p>
             <div className="space-y-3">
               {analysis.factors.map((f) => {
                 const isPositive = f.homeDelta > 0;
