@@ -10,6 +10,11 @@
     python3 backend/train.py --input predictions-history.json --dry-run   # 只看結果，不寫檔
     python3 backend/train.py --input data.csv --refit-weights             # 完整重訓權重（需要夠多資料與特徵欄位）
 
+    # --output 指到還不存在的檔案時（例如 /tmp/refit_weights.json），
+    # 舊權重與中繼資料（seasons、totalGames、recentBacktest 等）會取自
+    # backend/model_weights.json 當底，寫出的檔案不會缺欄位，
+    # 舊權重對照與 validationComparison 也照常產生。
+
 預設行為是「校準」而非「重訓」：
   用已結算的比賽，學一個 Platt scaling 校準（a + b * logit(p)），
   修正模型「太過自信 / 太過保守」的問題，原始權重完全不動。
@@ -309,6 +314,30 @@ def load_weights_file(path: str) -> dict:
         return json.load(f)
 
 
+# 預設權重檔：--output 還不存在時，舊權重與中繼資料的來源。
+DEFAULT_WEIGHTS_PATH = "backend/model_weights.json"
+
+
+def load_base_weights(output_path: str) -> tuple[dict, str]:
+    """讀舊權重檔當底，回傳 (weights_data, 來源)。
+
+    來源：
+    - "output"：--output 指定的檔案存在，直接讀它（要更新的那份）。
+    - "fallback"：--output 還不存在，改讀預設權重檔
+      backend/model_weights.json，當舊權重對照與中繼資料的來源。
+    - "empty"：兩個檔案都不存在，回傳空權重（舊權重對照無法列出）。
+
+    舊版直接讀 --output：檔案不存在時回傳空 dict，
+    舊權重對照印不出來，寫出的檔案也少了 seasons／totalGames／
+    recentBacktest 等欄位；寫檔時以這份當底，中繼資料自然保留。
+    """
+    if os.path.exists(output_path):
+        return load_weights_file(output_path), "output"
+    if os.path.abspath(output_path) != os.path.abspath(DEFAULT_WEIGHTS_PATH) and os.path.exists(DEFAULT_WEIGHTS_PATH):
+        return load_weights_file(DEFAULT_WEIGHTS_PATH), "fallback"
+    return {"weights": {}}, "empty"
+
+
 def atomic_write_json(path: str, data: dict) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix=".model_weights-", suffix=".tmp", dir=directory)
@@ -355,7 +384,14 @@ def main(argv: list[str] | None = None) -> int:
     before = metrics(rows)
     print(f"校準前：準確率 {before['accuracy']}，Brier {before['brierScore']}，logLoss {before['logLoss']}")
 
-    weights_data = load_weights_file(args.output)
+    # 舊權重檔：優先讀 --output 指定的檔案（要更新的那份）；
+    # 若該檔還不存在（例如 --output 指到 /tmp/refit_weights.json），
+    # 改讀預設權重檔 backend/model_weights.json 當舊權重與中繼資料來源，
+    # 寫出的檔案才不會缺 seasons／totalGames／recentBacktest 等欄位，
+    # 舊權重對照與 validationComparison 也才印得出來。
+    weights_data, old_weights_source = load_base_weights(args.output)
+    if old_weights_source == "fallback":
+        print(f"輸出檔 {args.output} 還不存在，舊權重與中繼資料取自 {DEFAULT_WEIGHTS_PATH}。")
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "+00:00")
     refit_done = False
 
