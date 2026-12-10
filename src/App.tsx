@@ -15,9 +15,12 @@ import {
   recordPrediction,
   saveHistory,
   settlePredictions,
+  updateSportslottery,
   type PredictionInput,
   type PredictionRecord,
 } from './lib/predictionHistory';
+import type { ParlayGame } from './lib/sportslottery/parlay';
+import type { SportslotterySnapshot } from './lib/sportslottery/snapshot';
 import {
   computeRestStatus,
   fetchNBAInjuries,
@@ -190,6 +193,7 @@ export function App() {
         awayWinProb: res.awayWinProb,
         homeWinProb: res.homeWinProb,
         projectedSpread: res.projectedSpread,
+        projectedTotal: res.projectedTotal,
         awayB2B: aRest === 'b2b',
         homeB2B: hRest === 'b2b',
         awayInjuriesCount: injuriesByTeam[aTeam.id]?.players.length ?? 0,
@@ -393,6 +397,49 @@ export function App() {
     [preGameAnalysis.projectedSpread, homeScore, awayScore, minutesRemaining, isOvertime]
   );
 
+  // 運彩對照用的比賽 key：有選賽程比賽時用該場的紀錄 id，
+  // 手動選隊時用手動對戰 id（與預測紀錄的 id 規則相同）。
+  const todayDate = new Date().toISOString().slice(0, 10);
+  const sportslotteryGameKey = selectedGameId
+    ? makeRecordId(selectedGameId, syncedLiveGame ? gameDateOf(syncedLiveGame) : todayDate)
+    : makeManualRecordId(todayDate, awayTeam.id, homeTeam.id);
+  const sportslotteryGameDate = selectedGameId
+    ? syncedLiveGame
+      ? gameDateOf(syncedLiveGame)
+      : todayDate
+    : todayDate;
+
+  // 過關計算器用的今天比賽清單（附賽前分析）。
+  const parlayGames = useMemo<ParlayGame[]>(() => {
+    const list: ParlayGame[] = [];
+    for (const g of games) {
+      const pred = predictionsByGameId[g.id];
+      const aTeam = resolveTeamByAbbr(g.away.espnAbbr);
+      const hTeam = resolveTeamByAbbr(g.home.espnAbbr);
+      if (!pred || !aTeam || !hTeam) continue;
+      list.push({
+        gameKey: makeRecordId(g.id, gameDateOf(g)),
+        date: gameDateOf(g),
+        awayTeamId: aTeam.id,
+        homeTeamId: hTeam.id,
+        projectedSpread: pred.projectedSpread,
+        projectedTotal: pred.projectedTotal,
+        homeWinProb: pred.homeWinProb,
+        awayWinProb: pred.awayWinProb,
+      });
+    }
+    return list;
+  }, [games, predictionsByGameId]);
+
+  // 運彩快照變更時（使用者在「運彩對照」輸入盤口／賠率），
+  // 同步進該場的待結算預測紀錄；已結算的不動。
+  const handleSportslotterySnapshotChange = useCallback(
+    (recordId: string, snapshot: SportslotterySnapshot) => {
+      setHistory((prev) => updateSportslottery(prev, recordId, snapshot));
+    },
+    []
+  );
+
   const handleSwapTeams = () => {
     setAwayTeam(homeTeam);
     setHomeTeam(awayTeam);
@@ -586,6 +633,10 @@ export function App() {
             analysis={preGameAnalysis}
             modelTrainedAt={TRAINED_MODEL_TRAINED_AT}
             onGoToLiveSimulator={() => setActiveTab('live')}
+            sportslotteryGameKey={sportslotteryGameKey}
+            sportslotteryGameDate={sportslotteryGameDate}
+            parlayGames={parlayGames}
+            onSportslotterySnapshotChange={handleSportslotterySnapshotChange}
           />
         ) : (
           <InGameSimulator

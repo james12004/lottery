@@ -3,6 +3,15 @@ export function clamp(value: number, min: number, max: number): number {
 }
 
 /**
+ * Standard normal probability density function φ(z).
+ */
+export function normalPDF(z: number): number {
+  if (!Number.isFinite(z)) return 0;
+  if (z < -10 || z > 10) return 0;
+  return Math.exp(-0.5 * z * z) / Math.sqrt(2 * Math.PI);
+}
+
+/**
  * Standard normal cumulative distribution function Φ(z)
  * using Abramowitz & Stegun approximation (error < 7.5e-8).
  */

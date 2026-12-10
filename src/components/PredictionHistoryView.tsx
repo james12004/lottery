@@ -10,6 +10,8 @@ import {
   parseImportedHistory,
   type PredictionRecord,
 } from '../lib/predictionHistory';
+import { summarizeOutcomes } from '../lib/sportslottery/snapshot';
+import type { GameLines } from '../lib/sportslottery/lines';
 
 interface PredictionHistoryViewProps {
   records: PredictionRecord[];
@@ -91,6 +93,37 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = ({
   };
 
   const teamName = (id: string): string => TEAM_BY_ID[id]?.nameZh ?? id;
+
+  /** 運彩對帳欄：已結算顯示「中／總」，待結算顯示已輸了幾個盤口。 */
+  const sportslotteryCell = (r: PredictionRecord): string => {
+    const snap = r.sportslottery;
+    if (!snap) return '—';
+    if (snap.outcomes) {
+      const s = summarizeOutcomes(snap.outcomes);
+      if (s.total === 0) return '—';
+      return `${s.hit} 中／${s.total}${s.push > 0 ? `（${s.push} 走盤）` : ''}`;
+    }
+    const lines: GameLines = snap.lines;
+    let count = 0;
+    if (lines.moneyline?.home) count++;
+    if (lines.moneyline?.away) count++;
+    for (const s of lines.spreads ?? []) {
+      if (s.home) count++;
+      if (s.away) count++;
+    }
+    if (lines.total?.over) count++;
+    if (lines.total?.under) count++;
+    for (const m of [lines.margin12, lines.margin6, lines.margin3, lines.compound]) {
+      if (m) count += Object.keys(m).length;
+    }
+    if (lines.oddEven?.odd) count++;
+    if (lines.oddEven?.even) count++;
+    if (lines.homeTeamTotal?.over) count++;
+    if (lines.homeTeamTotal?.under) count++;
+    if (lines.awayTeamTotal?.over) count++;
+    if (lines.awayTeamTotal?.under) count++;
+    return count > 0 ? `已輸 ${count} 個盤口` : '—';
+  };
 
   return (
     <div className="space-y-6">
@@ -279,6 +312,7 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = ({
                   <th className="py-2 pr-3 font-semibold">預測主隊勝率</th>
                   <th className="py-2 pr-3 font-semibold">預測讓分</th>
                   <th className="py-2 pr-3 font-semibold">實際比分</th>
+                  <th className="py-2 pr-3 font-semibold">運彩對帳</th>
                   <th className="py-2 font-semibold">結果</th>
                 </tr>
               </thead>
@@ -306,6 +340,9 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = ({
                       {r.actualAwayPts !== undefined && r.actualHomePts !== undefined
                         ? `${r.actualAwayPts} - ${r.actualHomePts}`
                         : '—'}
+                    </td>
+                    <td className="py-2 pr-3 font-mono whitespace-nowrap">
+                      {sportslotteryCell(r)}
                     </td>
                     <td className="py-2">
                       {r.status === 'pending' ? (

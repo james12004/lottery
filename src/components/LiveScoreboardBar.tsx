@@ -14,6 +14,7 @@ export interface GameCardPrediction {
   awayWinProb: number;
   homeWinProb: number;
   projectedSpread: number;
+  projectedTotal: number;
   awayB2B: boolean;
   homeB2B: boolean;
   awayInjuriesCount: number;
