@@ -18,6 +18,10 @@ import type {
 import type { TeamInjuryReport } from '../services/espnApi';
 import { ProbabilityBar } from './ProbabilityBar';
 import { TeamPicker } from './TeamPicker';
+import { ParlayCalculator } from './ParlayCalculator';
+import { SportslotteryPanel } from './SportslotteryPanel';
+import type { ParlayGame } from '../lib/sportslottery/parlay';
+import type { SportslotterySnapshot } from '../lib/sportslottery/snapshot';
 
 interface PreGameViewProps {
   awayTeam: NBATeam;
@@ -48,6 +52,14 @@ interface PreGameViewProps {
   /** 訓練權重的訓練時間（例如 2026-12-06），顯示在勝率條下方。 */
   modelTrainedAt?: string;
   onGoToLiveSimulator: () => void;
+  /** 運彩對照用的比賽 key（預測紀錄 id），盤口與快照都用它對齊。 */
+  sportslotteryGameKey: string;
+  /** 運彩對照用的比賽日期（YYYY-MM-DD）。 */
+  sportslotteryGameDate: string;
+  /** 今天賽程列上的比賽（附賽前分析），供過關計算器選注。 */
+  parlayGames: ParlayGame[];
+  /** 運彩快照變更時（使用者輸入盤口／賠率），同步進預測紀錄。 */
+  onSportslotterySnapshotChange: (recordId: string, snapshot: SportslotterySnapshot) => void;
 }
 
 const REST_LABELS: Record<RestStatus, string> = {
@@ -92,6 +104,10 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
   analysis,
   modelTrainedAt,
   onGoToLiveSimulator,
+  sportslotteryGameKey,
+  sportslotteryGameDate,
+  parlayGames,
+  onSportslotterySnapshotChange,
 }) => {
   const [showManualOverride, setShowManualOverride] = useState(false);
 
@@ -535,6 +551,17 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
           </button>
         </div>
       </div>
+
+      {/* 台灣運彩對照（階段一＋階段二） */}
+      <SportslotteryPanel
+        awayTeam={awayTeam}
+        homeTeam={homeTeam}
+        analysis={analysis}
+        gameKey={sportslotteryGameKey}
+        gameDate={sportslotteryGameDate}
+        onSnapshotChange={onSportslotterySnapshotChange}
+      />
+      <ParlayCalculator games={parlayGames} />
     </div>
   );
 };

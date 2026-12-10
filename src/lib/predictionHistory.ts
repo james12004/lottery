@@ -6,6 +6,10 @@
 // 匯出的 JSON 可以直接餵給 backend/train.py。
 import { TRAINED_MODEL_RECENT_BACKTEST, TRAINED_MODEL_TRAINED_AT } from './probability/trainedWeights';
 import type { RestStatus, SituationalFactorItem } from './probability/situationalModel';
+import {
+  settleSnapshot,
+  type SportslotterySnapshot,
+} from './sportslottery/snapshot';
 
 export const PREDICTION_HISTORY_STORAGE_KEY = 'nba-prediction-history-v1';
 export const PREDICTION_HISTORY_VERSION = 1;
@@ -39,6 +43,12 @@ export interface PredictionRecord {
   correct?: boolean;
   createdAt: string;
   settledAt?: string;
+  /**
+   * 運彩快照（有在「運彩對照」輸入盤口／賠率時才有）：
+   * 當時算出的各玩法機率、使用者輸入的盤口／賠率，
+   * 結算後再補上每個選項的中／沒中／走盤。
+   */
+  sportslottery?: SportslotterySnapshot;
 }
 
 export interface PredictionInput {
@@ -105,6 +115,10 @@ function normalizeRecord(v: unknown): PredictionRecord | null {
     modelVersion: typeof r.modelVersion === 'string' ? r.modelVersion : '未知',
     source: r.source === 'manual' || r.source === 'backtest' ? r.source : 'live',
     createdAt: typeof r.createdAt === 'string' ? r.createdAt : new Date().toISOString(),
+    sportslottery:
+      r.sportslottery && typeof r.sportslottery === 'object'
+        ? (r.sportslottery as SportslotterySnapshot)
+        : undefined,
   };
 }
 
@@ -244,6 +258,31 @@ export function recordManyPredictions(
   return next;
 }
 
+/**
+ * 把運彩快照存進一筆待結算的預測紀錄（使用者在「運彩對照」
+ * 輸入盤口／賠率時呼叫）。已結算的紀錄不動；找不到該筆紀錄
+ * 時回傳原陣列。快照內容沒變時回傳同一個參照，避免 App 多餘重算。
+ */
+export function updateSportslottery(
+  records: PredictionRecord[],
+  recordId: string,
+  snapshot: SportslotterySnapshot
+): PredictionRecord[] {
+  const idx = records.findIndex((r) => r.id === recordId);
+  if (idx < 0) return records;
+  const existing = records[idx];
+  if (existing.status === 'settled') return records;
+  if (
+    existing.sportslottery &&
+    JSON.stringify(existing.sportslottery.lines) === JSON.stringify(snapshot.lines)
+  ) {
+    return records;
+  }
+  const next = [...records];
+  next[idx] = { ...existing, sportslottery: snapshot };
+  return next;
+}
+
 export interface FinalScore {
   gameId: string;
   date: string;
@@ -270,6 +309,14 @@ export function settlePredictions(
     settledCount += 1;
     const actualHomeWin = final.homeScore > final.awayScore;
     const predictedHomeWin = r.predictedHomeWinProb >= 0.5;
+    // 有運彩快照時，一併用終場比分對帳每個有填賠率的選項。
+    const sportslottery =
+      r.sportslottery && !r.sportslottery.outcomes
+        ? {
+            ...r.sportslottery,
+            outcomes: settleSnapshot(r.sportslottery, final.homeScore, final.awayScore),
+          }
+        : r.sportslottery;
     return {
       ...r,
       status: 'settled' as const,
@@ -278,6 +325,7 @@ export function settlePredictions(
       actualHomeWin,
       correct: predictedHomeWin === actualHomeWin,
       settledAt: now,
+      sportslottery,
     };
   });
   if (settledCount === 0) return { records, settledCount: 0 };
@@ -382,9 +430,12 @@ export function historyToJson(records: PredictionRecord[]): string {
 
 export function historyToCsv(records: PredictionRecord[]): string {
   const header =
-    'date,awayTeam,homeTeam,predictedHomeWinProb,projectedSpread,projectedTotal,actualHomePts,actualAwayPts,actualHomeWin,correct,status,modelVersion';
-  const rows = records.map((r) =>
-    [
+    'date,awayTeam,homeTeam,predictedHomeWinProb,projectedSpread,projectedTotal,actualHomePts,actualAwayPts,actualHomeWin,correct,status,modelVersion,sportslotteryOutcomes';
+  const rows = records.map((r) => {
+    const outcomes = r.sportslottery?.outcomes
+      ?.map((o) => `${o.optionId}:${o.result}`)
+      .join(';');
+    return [
       r.date,
       r.awayTeamId,
       r.homeTeamId,
@@ -397,8 +448,9 @@ export function historyToCsv(records: PredictionRecord[]): string {
       r.correct === undefined ? '' : r.correct ? 1 : 0,
       r.status,
       r.modelVersion,
-    ].join(',')
-  );
+      outcomes ?? '',
+    ].join(',');
+  });
   return [header, ...rows].join('\n');
 }
 
