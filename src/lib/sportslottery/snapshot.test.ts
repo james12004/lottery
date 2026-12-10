@@ -12,6 +12,7 @@ function analysis(): PreGameAnalysis {
     projectedHomeScore: 116.5,
     projectedAwayScore: 111.5,
     factors: [],
+    features: { netDiff: 5, homeB2B: 0, awayB2B: 0, momentumDiff: 0.1, efgDiff: 2 },
   };
 }
 

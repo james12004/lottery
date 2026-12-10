@@ -120,8 +120,13 @@ def load_rows(path: str) -> list[dict]:
             for key in ("date", "awayTeam", "homeTeam", "projectedSpread"):
                 if item.get(key) is not None:
                     row[key] = item[key]
+            # 特徵欄位可能在頂層，也可能包在 features 物件裡
+            #（App 匯出的 JSON 是後者：features: {netDiff, ...}）。
+            nested = item.get("features") if isinstance(item.get("features"), dict) else {}
             for col in FEATURE_COLUMNS:
                 v = to_float(item.get(col))
+                if v is None:
+                    v = to_float(nested.get(col))
                 if v is not None:
                     row[col] = v
             rows.append(row)
@@ -227,7 +232,11 @@ def norm_pdf(x: float) -> float:
 
 
 def fit_probit(
-    xs: list[list[float]], ys: list[int], lr: float = 0.1, iters: int = 3000
+    xs: list[list[float]],
+    ys: list[int],
+    lr: float = 0.1,
+    iters: int = 3000,
+    sample_weights: list[float] | None = None,
 ) -> list[float]:
     """標準函式庫 probit 迴歸（梯度下降，特徵先標準化再換算回來）。
 
@@ -237,13 +246,17 @@ def fit_probit(
     不需要邏輯斯 log-odds 與 probit 之間的經驗換算係數（約 6.76 倍）。
     fit_logistic 仍保留給 Platt scaling 用（Platt 本來就是 logit 尺度）。
 
+    sample_weights（選填）：每場比賽的加權權重（例如時間衰減加權時，
+    越新的比賽權重越高）。不給時全部等權重。
     xs 每一列的第一個元素必須是 1（截距）。回傳原始尺度的係數。
     """
     n = len(xs)
     dim = len(xs[0])
-    means = [sum(x[j] for x in xs) / n for j in range(1, dim)]
+    ws = sample_weights if sample_weights is not None else [1.0] * n
+    w_sum = sum(ws) or 1.0
+    means = [sum(ws[i] * xs[i][j] for i in range(n)) / w_sum for j in range(1, dim)]
     stds = [
-        (sum((x[j] - means[j - 1]) ** 2 for x in xs) / n) ** 0.5 or 1.0
+        (sum(ws[i] * (xs[i][j] - means[j - 1]) ** 2 for i in range(n)) / w_sum) ** 0.5 or 1.0
         for j in range(1, dim)
     ]
     zs = [
@@ -253,7 +266,7 @@ def fit_probit(
     beta = [0.0] * dim
     for _ in range(iters):
         grads = [0.0] * dim
-        for z, y in zip(zs, ys):
+        for z, y, w in zip(zs, ys, ws):
             eta = min(10.0, max(-10.0, sum(b * v for b, v in zip(beta, z))))
             phi = norm_pdf(eta)
             cdf = min(1.0 - 1e-10, max(1e-10, norm_cdf(eta)))
@@ -261,9 +274,9 @@ def fit_probit(
             mills = phi / cdf if y else phi / (1.0 - cdf)
             err = -min(30.0, mills) if y else min(30.0, mills)
             for j in range(dim):
-                grads[j] += err * z[j]
+                grads[j] += w * err * z[j]
         for j in range(dim):
-            beta[j] -= lr * grads[j] / n
+            beta[j] -= lr * grads[j] / w_sum
     # 換算回原始尺度：coef_j = beta_j / std_j；
     # 截距 = beta_0 - sum(beta_j * mean_j / std_j)
     coef = [beta[0] - sum(beta[j] * means[j - 1] / stds[j - 1] for j in range(1, dim))]
@@ -363,6 +376,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="只印結果，不寫檔")
     parser.add_argument("--refit-weights", action="store_true",
                         help="完整重訓權重（需要特徵欄位與至少 50 場比賽）")
+    parser.add_argument("--fit-iters", type=int, default=3000,
+                        help="probit 迴歸的梯度下降次數，預設 3000；雲端小檢查可用小數字（如 100）驗證流程")
+    parser.add_argument("--time-decay-half-life-days", type=float, default=None,
+                        help="時間衰減加權的半衰期（天）：越新的比賽權重越高，權重 = 0.5^(天數/半衰期)；不給時全部等權重")
+    parser.add_argument("--refit-variant", default="all-data",
+                        help="重訓變體名稱，寫進權重檔的 refitVariant 欄位（例如 all-data / recent-two-seasons / time-decay），預設 all-data")
+    parser.add_argument("--fit-on-all", action="store_true",
+                        help="訓練用全部輸入比賽，不留內部驗證切分（採用判斷由 refit_cycle.py 在外部驗證窗上做）；不加時預設 80/20 切分")
     args = parser.parse_args(argv)
 
     in_abs = os.path.abspath(args.input)
@@ -407,10 +428,14 @@ def main(argv: list[str] | None = None) -> int:
             print("；".join(reasons) + "。")
             print("改為只做 Platt scaling 校準（原始權重不動）。")
         else:
-            # 80/20 切分評估：前 80% 訓練，後 20% 驗證（依日期排序，避免未來資料洩漏）。
             ordered = sorted(rows, key=lambda r: str(r.get("date", "")))
-            split = max(1, int(len(ordered) * 0.8))
-            train_rows, test_rows = ordered[:split], ordered[split:]
+            if args.fit_on_all:
+                # 全部比賽都用來訓練（refit_cycle.py 會在外部驗證窗上做採用判斷）。
+                train_rows, test_rows = ordered, []
+            else:
+                # 80/20 切分評估：前 80% 訓練，後 20% 驗證（依日期排序，避免未來資料洩漏）。
+                split = max(1, int(len(ordered) * 0.8))
+                train_rows, test_rows = ordered[:split], ordered[split:]
             # 設計矩陣用前端符號慣例：前端讓分 = ... + homeB2BPenalty*homeB2B
             # - awayB2BPenalty*awayB2B ...，所以 awayB2B 欄位取負號，
             # 擬合出的係數才能 1:1 對應權重檔欄位（見 situationalModel.ts）。
@@ -421,7 +446,30 @@ def main(argv: list[str] | None = None) -> int:
             ]
             ys = [r["y"] for r in train_rows]
             std_dev = weights_data.get("weights", {}).get("gameStdDev", 11.5)
-            z_coef = fit_probit(xs, ys, lr=0.1, iters=3000)
+            # 時間衰減加權（選填）：以全部輸入比賽的最新日期為基準，
+            # 權重 = 0.5^(天數/半衰期)，越新的比賽權重越高。
+            sample_weights = None
+            if args.time_decay_half_life_days:
+                half_life = args.time_decay_half_life_days
+                latest = None
+                for r in rows:
+                    d = str(r.get("date", ""))[:10]
+                    if d and (latest is None or d > latest):
+                        latest = d
+                if latest:
+                    latest_dt = datetime.strptime(latest, "%Y-%m-%d")
+                    sample_weights = []
+                    for r in train_rows:
+                        d = str(r.get("date", ""))[:10]
+                        try:
+                            age_days = (latest_dt - datetime.strptime(d, "%Y-%m-%d")).days
+                        except ValueError:
+                            age_days = 0
+                        sample_weights.append(0.5 ** (max(0, age_days) / half_life))
+                    print(f"時間衰減加權：半衰期 {half_life} 天，"
+                          f"最舊比賽權重 {min(sample_weights):.3f}，最新比賽權重 1.000。")
+            z_coef = fit_probit(xs, ys, lr=0.1, iters=args.fit_iters,
+                                sample_weights=sample_weights)
             # probit 係數是 z-score 單位，乘 gameStdDev 就是分數尺度權重。
             coef = [c * std_dev for c in z_coef]
             new_weights = {
@@ -433,44 +481,70 @@ def main(argv: list[str] | None = None) -> int:
                 "efgWeight": round(coef[5], 4),
                 "gameStdDev": std_dev,
             }
-            # 驗證：用前端公式（簡化版）同時算舊權重與新權重，
-            # 在同一個驗證切分上對照，避免只印新模型數字造成的誤導。
-            test_probs_new = [frontend_prob_simple(r, new_weights) for r in test_rows]
-            test_m = metrics(test_rows, test_probs_new)
-            old_weights = weights_data.get("weights", {})
-            old_m = None
-            adopt = None
-            if all(k in old_weights for k in WEIGHT_KEYS + ["gameStdDev"]):
-                test_probs_old = [frontend_prob_simple(r, old_weights) for r in test_rows]
-                old_m = metrics(test_rows, test_probs_old)
-                adopt = (
-                    test_m["brierScore"] < old_m["brierScore"]
-                    and test_m["logLoss"] < old_m["logLoss"]
-                )
-            print(f"重訓完成（訓練 {len(train_rows)} 場，驗證 {len(test_rows)} 場，probit 迴歸）：")
-            print(f"  新權重：{json.dumps(new_weights, ensure_ascii=False)}")
-            if old_m is not None:
-                print(f"  驗證集（前端公式簡化版）：舊權重 準確率 {old_m['accuracy']}，Brier {old_m['brierScore']}，logLoss {old_m['logLoss']}")
-                print(f"  驗證集（前端公式簡化版）：新權重 準確率 {test_m['accuracy']}，Brier {test_m['brierScore']}，logLoss {test_m['logLoss']}")
-                print("  採用門檻（Brier 與 logLoss 兩項都優於舊權重）："
-                      + ("通過，建議採用" if adopt else "未通過，建議不採用"))
+            if args.fit_on_all:
+                # 全部比賽都拿去訓練了，沒有內部驗證集：只印訓練集內部指標
+                #（樣本內估計，偏樂觀，僅供參考），採用判斷交給 refit_cycle.py。
+                in_sample_probs = [frontend_prob_simple(r, new_weights) for r in train_rows]
+                test_m = metrics(train_rows, in_sample_probs)
+                old_m = None
+                adopt = None
+                print(f"重訓完成（訓練 {len(train_rows)} 場，--fit-on-all，probit 迴歸）：")
+                print(f"  新權重：{json.dumps(new_weights, ensure_ascii=False)}")
+                print(f"  訓練集內部指標（樣本內估計，偏樂觀，僅供參考）：準確率 {test_m['accuracy']}，Brier {test_m['brierScore']}，logLoss {test_m['logLoss']}")
+                print("  採用判斷不在這裡做：請由 refit_cycle.py 在外部驗證窗（最近 100 場）上對照。")
             else:
-                print(f"  驗證集（前端公式簡化版）：新權重 準確率 {test_m['accuracy']}，Brier {test_m['brierScore']}，logLoss {test_m['logLoss']}")
-                print("  （舊權重檔缺少欄位，無法列出舊權重對照）")
+                # 驗證：用前端公式（簡化版）同時算舊權重與新權重，
+                # 在同一個驗證切分上對照，避免只印新模型數字造成的誤導。
+                test_probs_new = [frontend_prob_simple(r, new_weights) for r in test_rows]
+                test_m = metrics(test_rows, test_probs_new)
+                old_weights = weights_data.get("weights", {})
+                old_m = None
+                adopt = None
+                if all(k in old_weights for k in WEIGHT_KEYS + ["gameStdDev"]):
+                    test_probs_old = [frontend_prob_simple(r, old_weights) for r in test_rows]
+                    old_m = metrics(test_rows, test_probs_old)
+                    adopt = (
+                        test_m["brierScore"] < old_m["brierScore"]
+                        and test_m["logLoss"] < old_m["logLoss"]
+                    )
+                print(f"重訓完成（訓練 {len(train_rows)} 場，驗證 {len(test_rows)} 場，probit 迴歸）：")
+                print(f"  新權重：{json.dumps(new_weights, ensure_ascii=False)}")
+                if old_m is not None:
+                    print(f"  驗證集（前端公式簡化版）：舊權重 準確率 {old_m['accuracy']}，Brier {old_m['brierScore']}，logLoss {old_m['logLoss']}")
+                    print(f"  驗證集（前端公式簡化版）：新權重 準確率 {test_m['accuracy']}，Brier {test_m['brierScore']}，logLoss {test_m['logLoss']}")
+                    print("  採用門檻（Brier 與 logLoss 兩項都優於舊權重）："
+                          + ("通過，建議採用" if adopt else "未通過，建議不採用"))
+                else:
+                    print(f"  驗證集（前端公式簡化版）：新權重 準確率 {test_m['accuracy']}，Brier {test_m['brierScore']}，logLoss {test_m['logLoss']}")
+                    print("  （舊權重檔缺少欄位，無法列出舊權重對照）")
             print("  注意：gameStdDev 不由 probit 迴歸估計，沿用舊值；"
                   "驗證用前端公式簡化版（不含高原加成與 tov／orb／ftr 項，efg 項不 clamp）。")
             weights_data["weights"] = new_weights
             weights_data["trainedAt"] = now
+            # 持續學習的起始／新版基礎權重：標記訓練模式與版本，
+            # 前端讀到 baseVersion 變化時會把線上 delta 歸零。
+            weights_data["trainingMode"] = "continuous-learning-base-v1"
+            weights_data["baseVersion"] = (
+                "cl-base-" + datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            )
+            weights_data["refitVariant"] = args.refit_variant
             weights_data["metrics"] = {
                 "accuracy": test_m["accuracy"],
                 "brierScore": test_m["brierScore"],
                 "logLoss": test_m["logLoss"],
             }
-            weights_data["metricsNote"] = (
-                f"重訓後在 {len(test_rows)} 場驗證集上的指標（訓練集 {len(train_rows)} 場，"
-                "probit 迴歸，前端公式簡化版）；"
-                "原始 2701 場的指標請見 git 歷史。"
-            )
+            if args.fit_on_all:
+                weights_data["metricsNote"] = (
+                    f"在全部 {len(train_rows)} 場訓練集上的內部指標"
+                    "（--fit-on-all，樣本內估計，偏樂觀，僅供參考）；"
+                    "採用判斷由 refit_cycle.py 在外部驗證窗（最近 100 場）上做。"
+                )
+            else:
+                weights_data["metricsNote"] = (
+                    f"重訓後在 {len(test_rows)} 場驗證集上的指標（訓練集 {len(train_rows)} 場，"
+                    "probit 迴歸，前端公式簡化版）；"
+                    "原始 2701 場的指標請見 git 歷史。"
+                )
             if old_m is not None:
                 weights_data["validationComparison"] = {
                     "old": old_m,

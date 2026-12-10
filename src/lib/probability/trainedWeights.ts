@@ -45,6 +45,13 @@ export interface TrainedModelFile {
   weights: ModelWeights;
   calibration?: ModelCalibration;
   recentBacktest?: BacktestGame[];
+  /**
+   * 訓練模式。持續學習的起始權重由 train.py --refit-weights 寫入
+   * "continuous-learning-base-v1"；舊權重檔沒有這個欄位時視為 "legacy-2026-12-06"。
+   */
+  trainingMode?: string;
+  /** 基礎權重版本（例如 "cl-base-2026-12-20"）；線上 delta 會綁定這個版本，換版就歸零。 */
+  baseVersion?: string;
 }
 
 const parsed = rawWeights as unknown as TrainedModelFile;
@@ -91,6 +98,16 @@ export const TRAINED_MODEL_WEIGHTS: ModelWeights = {
 
 export const TRAINED_MODEL_TRAINED_AT: string =
   typeof parsed.trainedAt === 'string' ? parsed.trainedAt : '未知';
+
+/** 訓練模式：舊權重檔沒有這個欄位時視為 2026-12-06 的固定權重。 */
+export const TRAINED_MODEL_TRAINING_MODE: string =
+  typeof parsed.trainingMode === 'string' ? parsed.trainingMode : 'legacy-2026-12-06';
+
+/** 基礎權重版本；線上學習的 delta 綁定這個版本。 */
+export const TRAINED_MODEL_BASE_VERSION: string =
+  typeof parsed.baseVersion === 'string' && parsed.baseVersion.length > 0
+    ? parsed.baseVersion
+    : 'legacy-2026-12-06';
 
 export const TRAINED_MODEL_METRICS = parsed.metrics ?? null;
 
