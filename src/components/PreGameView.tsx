@@ -45,6 +45,8 @@ interface PreGameViewProps {
   enableMomentum: boolean;
   onChangeEnableMomentum: (val: boolean) => void;
   analysis: PreGameAnalysis;
+  /** 訓練權重的訓練時間（例如 2026-12-06），顯示在勝率條下方。 */
+  modelTrainedAt?: string;
   onGoToLiveSimulator: () => void;
 }
 
@@ -88,6 +90,7 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
   enableMomentum,
   onChangeEnableMomentum,
   analysis,
+  modelTrainedAt,
   onGoToLiveSimulator,
 }) => {
   const [showManualOverride, setShowManualOverride] = useState(false);
@@ -172,6 +175,12 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
           `預測總分：${analysis.projectedTotal.toFixed(1)}（${analysis.projectedAwayScore.toFixed(0)} - ${analysis.projectedHomeScore.toFixed(0)}）`,
         ]}
       />
+      {modelTrainedAt && (
+        <p className="text-xs text-slate-500">
+          模型版本：{modelTrainedAt.slice(0, 10)} 訓練權重（backend/model_weights.json，2701
+          場）— 主場、Net 評分、B2B、動能與 eFG 係數都來自這組權重，不是寫死數字。
+        </p>
+      )}
 
       {/* Auto / Manual status — always visible so the mode never changes silently */}
       <div

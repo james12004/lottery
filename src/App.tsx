@@ -1,11 +1,23 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { BarChart3, Radio, Trophy, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BarChart3, History, Radio, Trophy, X } from 'lucide-react';
 import { NBA_TEAMS, TEAM_BY_ID, resolveTeamByAbbr, type NBATeam } from './data/teams';
 import {
   calculateInGameWinProb,
   calculatePreGameWinProb,
   type RestStatus,
 } from './lib/probability/situationalModel';
+import { TRAINED_MODEL_TRAINED_AT } from './lib/probability/trainedWeights';
+import {
+  loadHistory,
+  makeManualRecordId,
+  makeRecordId,
+  recordManyPredictions,
+  recordPrediction,
+  saveHistory,
+  settlePredictions,
+  type PredictionInput,
+  type PredictionRecord,
+} from './lib/predictionHistory';
 import {
   computeRestStatus,
   fetchNBAInjuries,
@@ -19,8 +31,14 @@ import {
 } from './components/LiveScoreboardBar';
 import { PreGameView } from './components/PreGameView';
 import { InGameSimulator } from './components/InGameSimulator';
+import { PredictionHistoryView } from './components/PredictionHistoryView';
 
-type ActiveTab = 'pregame' | 'live';
+type ActiveTab = 'pregame' | 'live' | 'history';
+
+/** 賽程列的比賽日期（YYYY-MM-DD），預測紀錄的 id 與結算都用它對齊。 */
+function gameDateOf(game: LiveNBAGame): string {
+  return game.date ? game.date.slice(0, 10) : game.dateKey;
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('pregame');
@@ -39,7 +57,14 @@ export function App() {
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
   const [hasInitializedSelection, setHasInitializedSelection] = useState(false);
 
-  // Notice shown when a game is picked from the scoreboard strip.
+  // 預測紀錄：第一次開啟時 loadHistory() 會先用 model_weights.json 的
+  // 10 場回測當種子，之後的預測會自動記下來、打完自動結算。
+  const [history, setHistory] = useState<PredictionRecord[]>(() => loadHistory());
+  const historyRef = useRef(history);
+  historyRef.current = history;
+  useEffect(() => {
+    saveHistory(history);
+  }, [history]);
   // Picking a game only selects it — it never silently switches tabs.
   const [selectionNotice, setSelectionNotice] = useState<{
     text: string;
@@ -174,6 +199,75 @@ export function App() {
     return map;
   }, [games, playedDatesByTeam, injuriesByTeam]);
 
+  // 自動記錄預測：賽程列上每一場比賽的賽前預測都記一筆。
+  // recordPrediction 會用 game id 去重，30 秒刷新不會重複記。
+  useEffect(() => {
+    if (games.length === 0) return;
+    const inputs: PredictionInput[] = [];
+    for (const g of games) {
+      const aTeam = resolveTeamByAbbr(g.away.espnAbbr);
+      const hTeam = resolveTeamByAbbr(g.home.espnAbbr);
+      if (!aTeam || !hTeam) continue;
+      const aRest =
+        playedDatesByTeam.size > 0
+          ? computeRestStatus(aTeam.id, g.dateKey, playedDatesByTeam)
+          : 'normal';
+      const hRest =
+        playedDatesByTeam.size > 0
+          ? computeRestStatus(hTeam.id, g.dateKey, playedDatesByTeam)
+          : 'normal';
+      const aInj = injuriesByTeam[aTeam.id]?.totalImpact ?? 0;
+      const hInj = injuriesByTeam[hTeam.id]?.totalImpact ?? 0;
+      const res = calculatePreGameWinProb({
+        homeTeam: hTeam,
+        awayTeam: aTeam,
+        isNeutralSite: g.neutralSite,
+        homeRestStatus: hRest,
+        awayRestStatus: aRest,
+        homeInjuryImpact: hInj,
+        awayInjuryImpact: aInj,
+        enableFourFactors: true,
+        enableMomentum: true,
+      });
+      inputs.push({
+        id: makeRecordId(g.id, gameDateOf(g)),
+        date: gameDateOf(g),
+        awayTeamId: aTeam.id,
+        homeTeamId: hTeam.id,
+        predictedHomeWinProb: res.homeWinProb,
+        predictedAwayWinProb: res.awayWinProb,
+        projectedSpread: res.projectedSpread,
+        projectedTotal: res.projectedTotal,
+        projectedHomeScore: res.projectedHomeScore,
+        projectedAwayScore: res.projectedAwayScore,
+        factors: res.factors,
+        homeRestStatus: hRest,
+        awayRestStatus: aRest,
+        homeInjuryImpact: hInj,
+        awayInjuryImpact: aInj,
+        isNeutralSite: g.neutralSite,
+        source: 'live',
+      });
+    }
+    const next = recordManyPredictions(historyRef.current, inputs);
+    if (next !== historyRef.current) setHistory(next);
+  }, [games, playedDatesByTeam, injuriesByTeam]);
+
+  // 自動結算：ESPN 回報終場比分的比賽，把對應的待結算紀錄結算掉。
+  useEffect(() => {
+    const finals = games
+      .filter((g) => g.statusState === 'post')
+      .map((g) => ({
+        gameId: g.id,
+        date: gameDateOf(g),
+        homeScore: g.home.score,
+        awayScore: g.away.score,
+      }));
+    if (finals.length === 0) return;
+    const { records, settledCount } = settlePredictions(historyRef.current, finals);
+    if (settledCount > 0) setHistory(records);
+  }, [games]);
+
   // Effective rest & injury values (auto-detected unless manually overridden)
   const autoAwayRest: RestStatus = useMemo(() => {
     if (syncedLiveGame && playedDatesByTeam.size > 0) {
@@ -259,6 +353,34 @@ export function App() {
     ]
   );
 
+  // 手動選隊的預測也記一筆（沒有對應的賽程比賽時才記，否則上面
+  // 的賽程紀錄已經涵蓋了）。同一天同一對戰只會更新，不會重複記。
+  useEffect(() => {
+    if (selectedGameId !== null) return;
+    const today = new Date().toISOString().slice(0, 10);
+    const next = recordPrediction(historyRef.current, {
+      id: makeManualRecordId(today, awayTeam.id, homeTeam.id),
+      date: today,
+      awayTeamId: awayTeam.id,
+      homeTeamId: homeTeam.id,
+      predictedHomeWinProb: preGameAnalysis.homeWinProb,
+      predictedAwayWinProb: preGameAnalysis.awayWinProb,
+      projectedSpread: preGameAnalysis.projectedSpread,
+      projectedTotal: preGameAnalysis.projectedTotal,
+      projectedHomeScore: preGameAnalysis.projectedHomeScore,
+      projectedAwayScore: preGameAnalysis.projectedAwayScore,
+      factors: preGameAnalysis.factors,
+      homeRestStatus: effectiveHomeRest,
+      awayRestStatus: effectiveAwayRest,
+      homeInjuryImpact: effectiveHomeInjury,
+      awayInjuryImpact: effectiveAwayInjury,
+      isNeutralSite,
+      source: 'manual',
+    });
+    if (next !== historyRef.current) setHistory(next);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preGameAnalysis, selectedGameId]);
+
   const inGameAnalysis = useMemo(
     () =>
       calculateInGameWinProb({
@@ -337,6 +459,18 @@ export function App() {
               <Radio className="h-4 w-4" />
               即時賽況勝率
             </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('history')}
+              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition sm:text-sm ${
+                activeTab === 'history'
+                  ? 'bg-sky-500 text-white shadow'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <History className="h-4 w-4" />
+              預測紀錄
+            </button>
           </div>
         </div>
       </header>
@@ -356,7 +490,11 @@ export function App() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 py-6">
-        {selectionNotice && (
+        {activeTab === 'history' ? (
+          <PredictionHistoryView records={history} onRecordsChange={setHistory} />
+        ) : (
+          <>
+            {selectionNotice && (
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
             <span>{selectionNotice.text}</span>
             <span className="flex items-center gap-2">
@@ -446,6 +584,7 @@ export function App() {
             enableMomentum={enableMomentum}
             onChangeEnableMomentum={setEnableMomentum}
             analysis={preGameAnalysis}
+            modelTrainedAt={TRAINED_MODEL_TRAINED_AT}
             onGoToLiveSimulator={() => setActiveTab('live')}
           />
         ) : (
@@ -471,6 +610,8 @@ export function App() {
               setMinutesRemaining(48);
             }}
           />
+        )}
+          </>
         )}
       </main>
     </div>
