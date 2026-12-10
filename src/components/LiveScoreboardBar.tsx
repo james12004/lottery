@@ -88,7 +88,7 @@ export const LiveScoreboardBar: React.FC<LiveScoreboardBarProps> = ({
             </span>
             <span className="text-slate-400">
               {games.length > 0
-                ? `已自動載入近期 ${games.length} 場賽事（含 B2B 與傷兵自動評估，點擊查看詳情）`
+                ? `已自動載入近期 ${games.length} 場賽事（含 B2B 與傷兵自動評估）。點一場比賽只會選取它，不會自動跳頁；可左右滑動查看更多賽事。`
                 : '近期無排定賽事，可直接使用下方模擬器'}
             </span>
           </div>
@@ -170,8 +170,17 @@ export const LiveScoreboardBar: React.FC<LiveScoreboardBarProps> = ({
                         {isLive && (
                           <span className="h-1.5 w-1.5 rounded-full bg-rose-500 animate-ping" />
                         )}
-                        {formatStatusInTaiwanTime(game)}
+                        {isLive
+                          ? `進行中 · ${formatStatusInTaiwanTime(game)}`
+                          : isPost
+                            ? '已結束'
+                            : `未開賽 · ${formatStatusInTaiwanTime(game)}`}
                       </span>
+                      {isSelected && (
+                        <span className="rounded bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold text-slate-950">
+                          目前查看中
+                        </span>
+                      )}
                       {game.oddsDetail && (
                         <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
                           {game.oddsDetail}
@@ -192,7 +201,7 @@ export const LiveScoreboardBar: React.FC<LiveScoreboardBarProps> = ({
                           )}
                         </div>
                         <span className="font-mono text-sm font-bold text-slate-100">
-                          {game.statusState === 'pre' ? `${awayPct}%` : game.away.score}
+                          {game.statusState === 'pre' ? '–' : game.away.score}
                         </span>
                       </div>
 
@@ -210,7 +219,7 @@ export const LiveScoreboardBar: React.FC<LiveScoreboardBarProps> = ({
                           )}
                         </div>
                         <span className="font-mono text-sm font-bold text-amber-300">
-                          {game.statusState === 'pre' ? `${homePct}%` : game.home.score}
+                          {game.statusState === 'pre' ? '–' : game.home.score}
                         </span>
                       </div>
                     </div>
