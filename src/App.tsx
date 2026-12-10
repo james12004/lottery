@@ -6,15 +6,20 @@ import {
   calculatePreGameWinProb,
   type RestStatus,
 } from './lib/probability/situationalModel';
-import { TRAINED_MODEL_TRAINED_AT } from './lib/probability/trainedWeights';
 import {
+  TRAINED_MODEL_TRAINED_AT,
+  TRAINED_MODEL_WEIGHTS,
+} from './lib/probability/trainedWeights';
+import { seasonOfDate } from './lib/probability/onlineUpdate';
+import {
+  catchUpOnOpen,
   loadHistory,
   makeManualRecordId,
   makeRecordId,
   recordManyPredictions,
   recordPrediction,
   saveHistory,
-  settlePredictions,
+  settleAndLearn,
   updateSportslottery,
   type PredictionInput,
   type PredictionRecord,
@@ -68,6 +73,16 @@ export function App() {
   useEffect(() => {
     saveHistory(history);
   }, [history]);
+  // 開 App 時補算：把之前已結算、有特徵值、但還沒被線上學習學過的
+  // 比賽（例如匯入的舊紀錄）按日期順序補學起來。沒有排程，靠打開 App 觸發。
+  useEffect(() => {
+    const { records, learnedCount } = catchUpOnOpen(
+      historyRef.current,
+      TRAINED_MODEL_WEIGHTS
+    );
+    if (learnedCount > 0) setHistory(records);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // Picking a game only selects it — it never silently switches tabs.
   const [selectionNotice, setSelectionNotice] = useState<{
     text: string;
@@ -251,13 +266,16 @@ export function App() {
         awayInjuryImpact: aInj,
         isNeutralSite: g.neutralSite,
         source: 'live',
+        season: seasonOfDate(gameDateOf(g)),
+        features: res.features,
       });
     }
     const next = recordManyPredictions(historyRef.current, inputs);
     if (next !== historyRef.current) setHistory(next);
   }, [games, playedDatesByTeam, injuriesByTeam]);
 
-  // 自動結算：ESPN 回報終場比分的比賽，把對應的待結算紀錄結算掉。
+  // 自動結算＋學習：ESPN 回報終場比分的比賽，把對應的待結算紀錄結算掉，
+  // 結算完立刻用存下的特徵值做一次線上學習（同一場只學一次）。
   useEffect(() => {
     const finals = games
       .filter((g) => g.statusState === 'post')
@@ -268,8 +286,12 @@ export function App() {
         awayScore: g.away.score,
       }));
     if (finals.length === 0) return;
-    const { records, settledCount } = settlePredictions(historyRef.current, finals);
-    if (settledCount > 0) setHistory(records);
+    const { records, settledCount, learnedCount } = settleAndLearn(
+      historyRef.current,
+      finals,
+      TRAINED_MODEL_WEIGHTS
+    );
+    if (settledCount > 0 || learnedCount > 0) setHistory(records);
   }, [games]);
 
   // Effective rest & injury values (auto-detected unless manually overridden)
@@ -380,6 +402,8 @@ export function App() {
       awayInjuryImpact: effectiveAwayInjury,
       isNeutralSite,
       source: 'manual',
+      season: seasonOfDate(today),
+      features: preGameAnalysis.features,
     });
     if (next !== historyRef.current) setHistory(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps

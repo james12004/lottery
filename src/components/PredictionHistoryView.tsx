@@ -4,12 +4,15 @@ import { TEAM_BY_ID } from '../data/teams';
 import {
   calibrationBuckets,
   computeMetrics,
+  extractOnlineStateFromImport,
   historyToCsv,
   historyToJson,
   mergeHistories,
   parseImportedHistory,
   type PredictionRecord,
 } from '../lib/predictionHistory';
+import { loadOnlineState, saveOnlineState } from '../lib/probability/onlineUpdate';
+import { TRAINED_MODEL_BASE_VERSION } from '../lib/probability/trainedWeights';
 import { summarizeOutcomes } from '../lib/sportslottery/snapshot';
 import type { GameLines } from '../lib/sportslottery/lines';
 
@@ -86,7 +89,19 @@ export const PredictionHistoryView: React.FC<PredictionHistoryViewProps> = ({
       }
       const merged = mergeHistories(records, imported);
       onRecordsChange(merged);
-      setImportInfo(`已匯入 ${imported.length} 筆，合併後共 ${merged.length} 筆。`);
+      // 匯入檔裡若有線上學習狀態（baseVersion 相同、且比目前的狀態新），
+      // 一併還原 delta，避免清掉瀏覽器資料後學習進度歸零。
+      // 舊的備份不會覆蓋比較新的狀態。
+      const importedState = extractOnlineStateFromImport(text);
+      let restoredNote = '';
+      if (importedState) {
+        const current = loadOnlineState(TRAINED_MODEL_BASE_VERSION);
+        if (importedState.updatedGames > current.updatedGames) {
+          saveOnlineState(importedState);
+          restoredNote = `線上學習狀態也已還原（已學 ${importedState.updatedGames} 場）。`;
+        }
+      }
+      setImportInfo(`已匯入 ${imported.length} 筆，合併後共 ${merged.length} 筆。${restoredNote}`);
     } catch {
       setImportError('讀取檔案失敗，請確認檔案沒有損壞。');
     }

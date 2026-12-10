@@ -3,9 +3,30 @@
 // 儲存位置：瀏覽器 localStorage（key 見 STORAGE_KEY），不靠後端，
 // 所以紀錄只存在這台瀏覽器；換電腦或清掉瀏覽器資料就會不見。
 // 要帶走或拿去訓練，請用「預測紀錄」頁的匯出 JSON / CSV。
-// 匯出的 JSON 可以直接餵給 backend/train.py。
-import { TRAINED_MODEL_RECENT_BACKTEST, TRAINED_MODEL_TRAINED_AT } from './probability/trainedWeights';
+// 匯出的 JSON 可以直接餵給 backend/history_json_to_csv.py 轉成 CSV 再進 train.py。
+// 每一筆預測同時存下當時的特徵值（features），比賽結算後線上學習就用
+// 這組特徵更新權重；沒有特徵值的比賽（舊紀錄、回測種子）不會被學。
+import {
+  TRAINED_MODEL_BASE_VERSION,
+  TRAINED_MODEL_RECENT_BACKTEST,
+  TRAINED_MODEL_TRAINED_AT,
+  type ModelWeights,
+} from './probability/trainedWeights';
 import type { RestStatus, SituationalFactorItem } from './probability/situationalModel';
+import {
+  catchUpLearning,
+  checkRollback,
+  emptyOnlineState,
+  exportOnlineState,
+  loadOnlineState,
+  parseImportedOnlineState,
+  saveOnlineState,
+  seasonOfDate,
+  DEFAULT_ONLINE_PARAMS,
+  type LearnableGame,
+  type OnlineState,
+  type PredictionFeatures,
+} from './probability/onlineUpdate';
 import {
   settleSnapshot,
   type SportslotterySnapshot,
@@ -49,6 +70,18 @@ export interface PredictionRecord {
    * 結算後再補上每個選項的中／沒中／走盤。
    */
   sportslottery?: SportslotterySnapshot;
+  /** 賽季（例如 "2026-27"），沒給時由日期推算。 */
+  season?: string;
+  /**
+   * 預測當下的 probit 模型特徵值（與 backend 歷史特徵 CSV 同一單位與定義）。
+   * 比賽結算後線上學習用這組特徵更新權重；沒有特徵值的紀錄不會被學。
+   */
+  features?: PredictionFeatures;
+  /**
+   * 這場比賽結算後是否已經被線上學習學過。補算靠它判斷哪些比賽還沒學過；
+   * 同一場只學一次。回測種子沒有特徵值，直接標已學過（跳過）。
+   */
+  learned?: boolean;
 }
 
 export interface PredictionInput {
@@ -69,6 +102,10 @@ export interface PredictionInput {
   awayInjuryImpact: number;
   isNeutralSite: boolean;
   source: 'live' | 'manual';
+  /** 賽季（例如 "2026-27"），沒給時由日期推算。 */
+  season?: string;
+  /** 預測當下的 probit 模型特徵值（選填；舊的呼叫端與測試可以不傳）。 */
+  features?: PredictionFeatures;
 }
 
 export function makeRecordId(gameId: string, date: string): string {
@@ -91,6 +128,18 @@ function isRecord(v: unknown): v is PredictionRecord {
     Number.isFinite(r.predictedHomeWinProb) &&
     typeof r.projectedSpread === 'number' &&
     (r.status === 'pending' || r.status === 'settled')
+  );
+}
+
+function isValidFeatures(v: unknown): v is PredictionFeatures {
+  if (!v || typeof v !== 'object') return false;
+  const f = v as Record<string, unknown>;
+  return (
+    typeof f.netDiff === 'number' && Number.isFinite(f.netDiff) &&
+    typeof f.homeB2B === 'number' && Number.isFinite(f.homeB2B) &&
+    typeof f.awayB2B === 'number' && Number.isFinite(f.awayB2B) &&
+    typeof f.momentumDiff === 'number' && Number.isFinite(f.momentumDiff) &&
+    typeof f.efgDiff === 'number' && Number.isFinite(f.efgDiff)
   );
 }
 
@@ -119,6 +168,9 @@ function normalizeRecord(v: unknown): PredictionRecord | null {
       r.sportslottery && typeof r.sportslottery === 'object'
         ? (r.sportslottery as SportslotterySnapshot)
         : undefined,
+    season: typeof r.season === 'string' ? r.season : seasonOfDate(r.date),
+    features: isValidFeatures(r.features) ? { ...r.features } : undefined,
+    learned: typeof r.learned === 'boolean' ? r.learned : false,
   };
 }
 
@@ -182,6 +234,9 @@ function seedFromBacktest(): PredictionRecord[] {
       correct: g.correct,
       createdAt: `${g.date}T00:00:00.000Z`,
       settledAt: `${g.date}T00:00:00.000Z`,
+      season: seasonOfDate(g.date),
+      // 回測種子沒有預測當下的特徵值，無法參與線上學習，直接標已學過。
+      learned: true,
     };
   });
 }
@@ -243,6 +298,9 @@ export function recordPrediction(
     source: input.source,
     status: 'pending',
     createdAt: now,
+    season: input.season ?? seasonOfDate(input.date),
+    features: input.features ? { ...input.features } : undefined,
+    learned: false,
   };
   return sortNewestFirst([created, ...records]);
 }
@@ -330,6 +388,108 @@ export function settlePredictions(
   });
   if (settledCount === 0) return { records, settledCount: 0 };
   return { records: next, settledCount };
+}
+
+function toLearnableGame(r: PredictionRecord): LearnableGame | null {
+  if (
+    r.status !== 'settled' ||
+    typeof r.actualHomeWin !== 'boolean' ||
+    !r.features ||
+    r.learned
+  ) {
+    return null;
+  }
+  return {
+    id: r.id,
+    date: r.date,
+    season: r.season,
+    status: 'settled',
+    actualHomeWin: r.actualHomeWin,
+    features: r.features,
+    learned: false,
+  };
+}
+
+/**
+ * 開 App 時補算（沒有排程，靠「打開 App」觸發）：
+ * 找出所有「已結算、有特徵值、還沒學過」的比賽，按日期順序一場一場學，
+ * 學完逐場標記 learned 並寫回。幾天沒開 App，下次打開一次補多場；
+ * 中途關掉 App，下次從第一場還沒標記的繼續，不重複學、不漏學。
+ * 補算後檢查自動退回：最近 50 場線上權重明顯比基礎權重差時，
+ * 丟棄 delta 回到基礎權重（已學過的標記不變，不會重學同一場）。
+ */
+export function catchUpOnOpen(
+  records: PredictionRecord[],
+  baseWeights: ModelWeights
+): { records: PredictionRecord[]; learnedCount: number; rolledBack: boolean } {
+  const games: LearnableGame[] = [];
+  for (const r of records) {
+    const g = toLearnableGame(r);
+    if (g) games.push(g);
+  }
+  if (games.length === 0) return { records, learnedCount: 0, rolledBack: false };
+
+  const state = loadOnlineState(TRAINED_MODEL_BASE_VERSION);
+  const result = catchUpLearning(games, baseWeights, DEFAULT_ONLINE_PARAMS, state);
+  let newState = result.state;
+  let rolledBack = false;
+
+  // 自動退回檢查：用全部已結算、有特徵的比賽取最近 50 場比對。
+  const allLearnable: LearnableGame[] = [];
+  for (const r of records) {
+    if (
+      r.status === 'settled' &&
+      typeof r.actualHomeWin === 'boolean' &&
+      r.features
+    ) {
+      allLearnable.push({
+        id: r.id,
+        date: r.date,
+        season: r.season,
+        status: 'settled',
+        actualHomeWin: r.actualHomeWin,
+        features: r.features,
+        learned: true,
+      });
+    }
+  }
+  const check = checkRollback(allLearnable, baseWeights, newState);
+  if (check.shouldRollback) {
+    rolledBack = true;
+    const reset = emptyOnlineState(TRAINED_MODEL_BASE_VERSION);
+    reset.rollbackCount = newState.rollbackCount + 1;
+    reset.lastRollbackAt = new Date().toISOString();
+    newState = reset;
+  }
+  saveOnlineState(newState);
+
+  const learnedIds = new Set(result.learnedIds);
+  const next = records.map((r) =>
+    learnedIds.has(r.id) ? { ...r, learned: true } : r
+  );
+  return { records: next, learnedCount: result.learnedCount, rolledBack };
+}
+
+/**
+ * 結算＋學習：先用 ESPN 終場比分結算，再對剛結算的比賽做補算。
+ * App 在抓到終場比分後呼叫這個（取代直接呼叫 settlePredictions）。
+ */
+export function settleAndLearn(
+  records: PredictionRecord[],
+  finals: FinalScore[],
+  baseWeights: ModelWeights
+): {
+  records: PredictionRecord[];
+  settledCount: number;
+  learnedCount: number;
+  rolledBack: boolean;
+} {
+  const { records: settled, settledCount } = settlePredictions(records, finals);
+  const { records: learned, learnedCount, rolledBack } = catchUpOnOpen(
+    settled,
+    baseWeights
+  );
+  return { records: learned, settledCount, learnedCount, rolledBack };
 }
 
 export interface HistoryMetrics {
@@ -421,6 +581,8 @@ export function historyToJson(records: PredictionRecord[]): string {
       version: PREDICTION_HISTORY_VERSION,
       exportedAt: new Date().toISOString(),
       modelVersion: TRAINED_MODEL_TRAINED_AT,
+      // 線上學習狀態一起匯出：重訓腳本用它重播 delta、還原線上權重。
+      onlineLearning: exportOnlineState(loadOnlineState(TRAINED_MODEL_BASE_VERSION)),
       records,
     },
     null,
@@ -429,8 +591,9 @@ export function historyToJson(records: PredictionRecord[]): string {
 }
 
 export function historyToCsv(records: PredictionRecord[]): string {
+  // 特徵欄位加在最後面：前面的欄位順序不變，舊的匯出格式不受影響。
   const header =
-    'date,awayTeam,homeTeam,predictedHomeWinProb,projectedSpread,projectedTotal,actualHomePts,actualAwayPts,actualHomeWin,correct,status,modelVersion,sportslotteryOutcomes';
+    'date,awayTeam,homeTeam,predictedHomeWinProb,projectedSpread,projectedTotal,actualHomePts,actualAwayPts,actualHomeWin,correct,status,modelVersion,sportslotteryOutcomes,netDiff,homeB2B,awayB2B,momentumDiff,efgDiff,season,learned';
   const rows = records.map((r) => {
     const outcomes = r.sportslottery?.outcomes
       ?.map((o) => `${o.optionId}:${o.result}`)
@@ -449,6 +612,13 @@ export function historyToCsv(records: PredictionRecord[]): string {
       r.status,
       r.modelVersion,
       outcomes ?? '',
+      r.features?.netDiff !== undefined ? r.features.netDiff.toFixed(4) : '',
+      r.features?.homeB2B !== undefined ? r.features.homeB2B : '',
+      r.features?.awayB2B !== undefined ? r.features.awayB2B : '',
+      r.features?.momentumDiff !== undefined ? r.features.momentumDiff.toFixed(4) : '',
+      r.features?.efgDiff !== undefined ? r.features.efgDiff.toFixed(4) : '',
+      r.season ?? '',
+      r.learned ? 1 : 0,
     ].join(',');
   });
   return [header, ...rows].join('\n');
@@ -476,6 +646,21 @@ export function parseImportedHistory(text: string): PredictionRecord[] {
     }
   }
   return sortNewestFirst(out);
+}
+
+/** 從匯入的 JSON 文字裡取出線上學習狀態（沒有或格式不對時回傳 null）。 */
+export function extractOnlineStateFromImport(text: string): OnlineState | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  return parseImportedOnlineState(
+    (parsed as { onlineLearning?: unknown }).onlineLearning,
+    TRAINED_MODEL_BASE_VERSION
+  );
 }
 
 export function mergeHistories(

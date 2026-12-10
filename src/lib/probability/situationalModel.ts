@@ -1,6 +1,8 @@
 import type { NBATeam } from '../../data/teams';
 import { clamp, normalCDF } from './math';
+import { applyDelta, loadOnlineState, type PredictionFeatures } from './onlineUpdate';
 import {
+  TRAINED_MODEL_BASE_VERSION,
   TRAINED_MODEL_CALIBRATION,
   TRAINED_MODEL_WEIGHTS,
   type ModelCalibration,
@@ -12,6 +14,7 @@ export type { ModelCalibration, ModelWeights } from './trainedWeights';
 /**
  * 呼叫端可以傳入部分權重來覆寫訓練權重（例如測試、或 train.py 產出
  * 新權重後的試算）。沒傳的欄位一律用訓練好的權重，不再寫死。
+ * 沒有覆寫時，用的是「基礎權重＋線上學習 delta」（持續學習的目前權重）。
  */
 export type ModelWeightsInput = Partial<ModelWeights> & {
   calibration?: ModelCalibration | null;
@@ -20,12 +23,18 @@ export type ModelWeightsInput = Partial<ModelWeights> & {
 export function resolveModelWeights(
   input?: ModelWeightsInput
 ): { weights: ModelWeights; calibration: ModelCalibration | null } {
+  if (input) {
+    return {
+      weights: { ...TRAINED_MODEL_WEIGHTS, ...input },
+      calibration:
+        'calibration' in input ? (input.calibration ?? null) : TRAINED_MODEL_CALIBRATION,
+    };
+  }
+  // 沒有覆寫：預測用基礎權重＋線上學習的 delta。
+  const onlineState = loadOnlineState(TRAINED_MODEL_BASE_VERSION);
   return {
-    weights: { ...TRAINED_MODEL_WEIGHTS, ...(input ?? {}) },
-    calibration:
-      input && 'calibration' in input
-        ? (input.calibration ?? null)
-        : TRAINED_MODEL_CALIBRATION,
+    weights: applyDelta(TRAINED_MODEL_WEIGHTS, onlineState.delta),
+    calibration: TRAINED_MODEL_CALIBRATION,
   };
 }
 
@@ -76,6 +85,13 @@ export interface PreGameAnalysis {
   projectedHomeScore: number;
   projectedAwayScore: number;
   factors: SituationalFactorItem[];
+  /**
+   * 預測當下的 probit 模型特徵值（與 backend 歷史特徵 CSV 同一單位與定義），
+   * 預測紀錄會把它存下來，比賽結算後線上學習就用這組特徵更新權重。
+   * 注意：顯示的勝率還包含高原、傷兵、四因子其餘三項等額外調整，
+   * 那些不在學習範圍內；線上學習只調整這 5 項特徵對應的權重。
+   */
+  features: PredictionFeatures;
 }
 
 export interface InGameContext {
@@ -280,6 +296,20 @@ export function calculatePreGameWinProb(
   const projectedHomeScore = (projectedTotal + projectedSpread) / 2;
   const projectedAwayScore = (projectedTotal - projectedSpread) / 2;
 
+  // 線上學習用的特徵值：與 backend 歷史特徵 CSV 同一單位與定義
+  //（netDiff 是淨效率差 × 節奏因子；動量是近 10 場勝率差（小數）；
+  // eFG 是百分點差）。動量／四因子關掉時該項特徵記 0，
+  // 因為預測當下本來就沒用到它，學習時也要一致。
+  const features: PredictionFeatures = {
+    netDiff: (homeNet - awayNet) * paceFactor,
+    homeB2B: homeRestStatus === 'b2b' ? 1 : 0,
+    awayB2B: awayRestStatus === 'b2b' ? 1 : 0,
+    momentumDiff: enableMomentum ? homeTeam.last10WinPct - awayTeam.last10WinPct : 0,
+    efgDiff: enableFourFactors
+      ? homeTeam.fourFactors.efgPct - awayTeam.fourFactors.efgPct
+      : 0,
+  };
+
   return {
     homeWinProb,
     awayWinProb,
@@ -288,6 +318,7 @@ export function calculatePreGameWinProb(
     projectedHomeScore,
     projectedAwayScore,
     factors,
+    features,
   };
 }
 
