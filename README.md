@@ -25,16 +25,16 @@
 
 ### 步驟
 
-```bash
-# 1. 取得程式碼
+```bat
+:: 1. 取得程式碼
 git clone https://github.com/james12004/lottery.git
 cd lottery
 
-# 2. 安裝依賴套件（第一次執行需要，之後不用重跑）
-npm install
+:: 2. 安裝依賴套件（第一次執行需要，之後不用重跑）
+npm.cmd install
 
-# 3. 啟動開發伺服器
-npm run dev
+:: 3. 啟動開發伺服器
+npm.cmd run dev
 ```
 
 啟動後在瀏覽器打開終端機顯示的網址，通常是：
@@ -45,33 +45,16 @@ http://localhost:5173
 
 改程式碼後頁面會自動重新整理，不用重開伺服器。
 
-### Windows 使用者請注意
-
-在 Windows 的命令提示字元（cmd）或 PowerShell 裡，`npm` 要寫成 `npm.cmd`，意思完全一樣：
-
-```bash
-# 安裝依賴套件（第一次執行需要）
-npm.cmd install
-
-# 啟動開發伺服器
-npm.cmd run dev
-```
-
-如果 `npm.cmd` 也找不到，請確認 Node.js 已安裝，且安裝時有勾選「Add to PATH」；裝好後要重開終端機再試。
+如果 `npm.cmd` 找不到，請確認 Node.js 已安裝，且安裝時有勾選「Add to PATH」；裝好後要重開終端機再試。
 
 ## 其他常用指令
 
-```bash
-npm run build    # 檢查 TypeScript 並打包正式版，產出到 dist/
-npm run preview  # 在本機預覽打包好的正式版
-npm run test     # 執行測試（vitest）
-```
-
-Windows 版（`npm` 改成 `npm.cmd`）：
-
-```bash
+```bat
+:: 檢查 TypeScript 並打包正式版，產出到 dist\
 npm.cmd run build
+:: 在本機預覽打包好的正式版
 npm.cmd run preview
+:: 執行測試（vitest）
 npm.cmd run test
 ```
 
@@ -110,15 +93,7 @@ npm.cmd run test
 - 前端用的是它的副本 `src/data/model_weights.json`，由 `src/lib/probability/trainedWeights.ts` 讀取；`src/lib/probability/situationalModel.ts` 不再寫死主場優勢等數字。
 - 重新訓練後，請同步副本再測試：
 
-```bash
-cp backend/model_weights.json src/data/model_weights.json
-npm run build
-npm run test
-```
-
-Windows 版（`cp` 改成 `copy`，`npm` 改成 `npm.cmd`）：
-
-```bash
+```bat
 copy backend\model_weights.json src\data\model_weights.json
 npm.cmd run build
 npm.cmd run test
@@ -126,27 +101,17 @@ npm.cmd run test
 
 ### 在你的電腦上跑訓練
 
-前置需求：Python 3（不需額外套件，只用標準函式庫）。Windows 使用者請注意：`python3` 通常要改成 `python`，如果 `python3` 沒反應就改用 `python`。
+前置需求：Python 3（不需額外套件，只用標準函式庫）。
 
-```bash
-# 1. 先在 App「預測紀錄」頁按「匯出 JSON（給 train.py）」，存成 predictions-history.json
-# 2. 只看結果，不寫檔：
-python3 backend/train.py --input predictions-history.json --dry-run
+```bat
+:: 1. 先在 App「預測紀錄」頁按「匯出 JSON（給 train.py）」，存成 predictions-history.json
+:: 2. 只看結果，不寫檔：
+python backend\train.py --input predictions-history.json --dry-run
 
-# 3. 真的更新權重檔（只新增 / 更新 calibration 欄位，原始權重不動）：
-python3 backend/train.py --input predictions-history.json --output backend/model_weights.json
+:: 3. 真的更新權重檔（只新增 / 更新 calibration 欄位，原始權重不動）：
+python backend\train.py --input predictions-history.json --output backend\model_weights.json
 
-# 4. 同步到前端並檢查：
-cp backend/model_weights.json src/data/model_weights.json
-npm run build
-npm run test
-```
-
-Windows 版的步驟 2–4（`python3` 改成 `python`，`cp` 改成 `copy`，`npm` 改成 `npm.cmd`）：
-
-```bash
-python backend/train.py --input predictions-history.json --dry-run
-python backend/train.py --input predictions-history.json --output backend/model_weights.json
+:: 4. 同步到前端並檢查：
 copy backend\model_weights.json src\data\model_weights.json
 npm.cmd run build
 npm.cmd run test
@@ -156,21 +121,17 @@ npm.cmd run test
 
 完整重訓權重（`--refit-weights`）需要 CSV 提供特徵欄位（`netDiff,homeB2B,awayB2B,momentumDiff,efgDiff`）且至少 50 場已結算比賽；資料不夠時腳本會明確拒絕並改做校準，不會假裝重訓成功。
 
-```bash
-python3 backend/train.py --input data.csv --refit-weights
+```bat
+python backend\train.py --input data.csv --refit-weights
 ```
-
-Windows 版：`python backend/train.py --input data.csv --refit-weights`
 
 ### 範例資料（只能測腳本，不能當正式訓練）
 
 `backend/sample_training_data.csv` 就是權重檔裡那 10 場真實回測，可用來測試腳本能不能跑：
 
-```bash
-python3 backend/train.py --input backend/sample_training_data.csv --dry-run
+```bat
+python backend\train.py --input backend\sample_training_data.csv --dry-run
 ```
-
-Windows 版：`python backend/train.py --input backend/sample_training_data.csv --dry-run`
 
 10 場比賽遠遠不夠真正校準或重訓，跑出來的數字看看就好。請先讓 App 每天自動累積預測紀錄，至少 20 場以上再談校準，50 場以上再談重訓。
 
