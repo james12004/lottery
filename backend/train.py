@@ -16,12 +16,19 @@
   校準結果寫進 model_weights.json 的 `calibration` 欄位，前端下次開啟
   就會自動套用。
 
---refit-weights 才是真的重訓權重：用邏輯斯迴歸重新估計
+--refit-weights 才是真的重訓權重：用 probit 迴歸重新估計
   homeCourtAdvantage / netRatingWeight / homeB2BPenalty /
   awayB2BPenalty / momentumWeight / efgWeight。
   它需要 CSV 提供特徵欄位（見下方 FEATURE_COLUMNS），而且
   至少 50 場已結算比賽；資料不夠時會明確拒絕並改做校準，
   絕不會拿幾場比賽假裝重訓出新權重。
+
+  為什麼是 probit 而不是邏輯斯迴歸：前端勝率公式是
+  p = Φ(spread / gameStdDev)，probit 係數是 z-score 單位，
+  乘上 gameStdDev 就是分數尺度的權重，可直接存進權重檔。
+  舊版用邏輯斯迴歸（log-odds 係數）直接存檔，尺度差了約 6.76 倍，
+  而且 awayB2B 的符號與前端公式相反（前端是減 awayB2BPenalty，
+  舊版卻是加係數），重訓出的權重不能直接用。
 
 輸入格式：
   (a) JSON：App「預測紀錄」頁匯出的檔案（{version, records: [...]} 或純陣列），
@@ -204,6 +211,85 @@ def fit_logistic(
     return coef
 
 
+def norm_cdf(x: float) -> float:
+    """標準常態累積分布函數 Φ（前端 normalCDF 的 Python 版）。"""
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def norm_pdf(x: float) -> float:
+    """標準常態機率密度函數 φ。"""
+    return math.exp(-0.5 * x * x) / math.sqrt(2.0 * math.pi)
+
+
+def fit_probit(
+    xs: list[list[float]], ys: list[int], lr: float = 0.1, iters: int = 3000
+) -> list[float]:
+    """標準函式庫 probit 迴歸（梯度下降，特徵先標準化再換算回來）。
+
+    模型：P(y=1) = Φ(x·β)，β 是 z-score 單位的係數。
+    前端勝率公式也是 probit：p = Φ(spread / gameStdDev)，
+    所以 β × gameStdDev 就是分數尺度的權重，可直接存進權重檔，
+    不需要邏輯斯 log-odds 與 probit 之間的經驗換算係數（約 6.76 倍）。
+    fit_logistic 仍保留給 Platt scaling 用（Platt 本來就是 logit 尺度）。
+
+    xs 每一列的第一個元素必須是 1（截距）。回傳原始尺度的係數。
+    """
+    n = len(xs)
+    dim = len(xs[0])
+    means = [sum(x[j] for x in xs) / n for j in range(1, dim)]
+    stds = [
+        (sum((x[j] - means[j - 1]) ** 2 for x in xs) / n) ** 0.5 or 1.0
+        for j in range(1, dim)
+    ]
+    zs = [
+        [1.0] + [(x[j] - means[j - 1]) / stds[j - 1] for j in range(1, dim)]
+        for x in xs
+    ]
+    beta = [0.0] * dim
+    for _ in range(iters):
+        grads = [0.0] * dim
+        for z, y in zip(zs, ys):
+            eta = min(10.0, max(-10.0, sum(b * v for b, v in zip(beta, z))))
+            phi = norm_pdf(eta)
+            cdf = min(1.0 - 1e-10, max(1e-10, norm_cdf(eta)))
+            # 負對數似然對 η 的導數：y=1 時 -φ/Φ，y=0 時 +φ/(1-Φ)。
+            mills = phi / cdf if y else phi / (1.0 - cdf)
+            err = -min(30.0, mills) if y else min(30.0, mills)
+            for j in range(dim):
+                grads[j] += err * z[j]
+        for j in range(dim):
+            beta[j] -= lr * grads[j] / n
+    # 換算回原始尺度：coef_j = beta_j / std_j；
+    # 截距 = beta_0 - sum(beta_j * mean_j / std_j)
+    coef = [beta[0] - sum(beta[j] * means[j - 1] / stds[j - 1] for j in range(1, dim))]
+    coef += [beta[j] / stds[j - 1] for j in range(1, dim)]
+    return coef
+
+
+def frontend_prob_simple(row: dict, weights: dict) -> float:
+    """前端勝率公式的簡化版（見 situationalModel.ts / evaluate_weights.py）。
+
+    spread = netDiff*netRatingWeight + homeCourtAdvantage
+           + homeB2BPenalty（主隊背靠背時）- awayB2BPenalty（客隊背靠背時）
+           + momentumDiff*momentumWeight + efgDiff*efgWeight
+    p = Φ(spread / gameStdDev)
+
+    簡化之處：不含高原加成（DEN/UTA）與四因子 tov／orb／ftr 項，
+    efg 項也不做前端的 ±2.5 clamp，因為 CSV 沒有這些欄位；
+    efg 權重受前端 clamp 影響，僅為近似。
+    """
+    w = weights
+    spread = (
+        float(row["netDiff"]) * w["netRatingWeight"]
+        + w["homeCourtAdvantage"]
+        + (w["homeB2BPenalty"] if int(row["homeB2B"]) else 0.0)
+        - (w["awayB2BPenalty"] if int(row["awayB2B"]) else 0.0)
+        + float(row["momentumDiff"]) * w["momentumWeight"]
+        + float(row["efgDiff"]) * w["efgWeight"]
+    )
+    return min(0.995, max(0.005, norm_cdf(spread / w["gameStdDev"])))
+
+
 def fit_platt(rows: list[dict]) -> tuple[float, float]:
     """Platt scaling：p_cal = sigmoid(a + b * logit(p))。"""
     xs = []
@@ -289,12 +375,19 @@ def main(argv: list[str] | None = None) -> int:
             ordered = sorted(rows, key=lambda r: str(r.get("date", "")))
             split = max(1, int(len(ordered) * 0.8))
             train_rows, test_rows = ordered[:split], ordered[split:]
+            # 設計矩陣用前端符號慣例：前端讓分 = ... + homeB2BPenalty*homeB2B
+            # - awayB2BPenalty*awayB2B ...，所以 awayB2B 欄位取負號，
+            # 擬合出的係數才能 1:1 對應權重檔欄位（見 situationalModel.ts）。
+            # 舊版用 +awayB2B 欄位，存檔後前端會反向扣分，符號是錯的。
             xs = [
-                [1.0, r["netDiff"], r["homeB2B"], r["awayB2B"], r["momentumDiff"], r["efgDiff"]]
+                [1.0, r["netDiff"], r["homeB2B"], -r["awayB2B"], r["momentumDiff"], r["efgDiff"]]
                 for r in train_rows
             ]
             ys = [r["y"] for r in train_rows]
-            coef = fit_logistic(xs, ys, lr=0.1, iters=3000)
+            std_dev = weights_data.get("weights", {}).get("gameStdDev", 11.5)
+            z_coef = fit_probit(xs, ys, lr=0.1, iters=3000)
+            # probit 係數是 z-score 單位，乘 gameStdDev 就是分數尺度權重。
+            coef = [c * std_dev for c in z_coef]
             new_weights = {
                 "homeCourtAdvantage": round(coef[0], 4),
                 "netRatingWeight": round(coef[1], 4),
@@ -302,14 +395,34 @@ def main(argv: list[str] | None = None) -> int:
                 "awayB2BPenalty": round(coef[3], 4),
                 "momentumWeight": round(coef[4], 4),
                 "efgWeight": round(coef[5], 4),
-                "gameStdDev": weights_data.get("weights", {}).get("gameStdDev", 11.5),
+                "gameStdDev": std_dev,
             }
-            test_probs = [sigmoid(sum(c * v for c, v in zip(coef, [1.0, r["netDiff"], r["homeB2B"], r["awayB2B"], r["momentumDiff"], r["efgDiff"]]))) for r in test_rows]
-            test_m = metrics(test_rows, test_probs)
-            print(f"重訓完成（訓練 {len(train_rows)} 場，驗證 {len(test_rows)} 場）：")
+            # 驗證：用前端公式（簡化版）同時算舊權重與新權重，
+            # 在同一個驗證切分上對照，避免只印新模型數字造成的誤導。
+            test_probs_new = [frontend_prob_simple(r, new_weights) for r in test_rows]
+            test_m = metrics(test_rows, test_probs_new)
+            old_weights = weights_data.get("weights", {})
+            old_m = None
+            adopt = None
+            if all(k in old_weights for k in WEIGHT_KEYS + ["gameStdDev"]):
+                test_probs_old = [frontend_prob_simple(r, old_weights) for r in test_rows]
+                old_m = metrics(test_rows, test_probs_old)
+                adopt = (
+                    test_m["brierScore"] < old_m["brierScore"]
+                    and test_m["logLoss"] < old_m["logLoss"]
+                )
+            print(f"重訓完成（訓練 {len(train_rows)} 場，驗證 {len(test_rows)} 場，probit 迴歸）：")
             print(f"  新權重：{json.dumps(new_weights, ensure_ascii=False)}")
-            print(f"  驗證集：準確率 {test_m['accuracy']}，Brier {test_m['brierScore']}，logLoss {test_m['logLoss']}")
-            print("  注意：gameStdDev 不由邏輯斯迴歸估計，沿用舊值。")
+            if old_m is not None:
+                print(f"  驗證集（前端公式簡化版）：舊權重 準確率 {old_m['accuracy']}，Brier {old_m['brierScore']}，logLoss {old_m['logLoss']}")
+                print(f"  驗證集（前端公式簡化版）：新權重 準確率 {test_m['accuracy']}，Brier {test_m['brierScore']}，logLoss {test_m['logLoss']}")
+                print("  採用門檻（Brier 與 logLoss 兩項都優於舊權重）："
+                      + ("通過，建議採用" if adopt else "未通過，建議不採用"))
+            else:
+                print(f"  驗證集（前端公式簡化版）：新權重 準確率 {test_m['accuracy']}，Brier {test_m['brierScore']}，logLoss {test_m['logLoss']}")
+                print("  （舊權重檔缺少欄位，無法列出舊權重對照）")
+            print("  注意：gameStdDev 不由 probit 迴歸估計，沿用舊值；"
+                  "驗證用前端公式簡化版（不含高原加成與 tov／orb／ftr 項，efg 項不 clamp）。")
             weights_data["weights"] = new_weights
             weights_data["trainedAt"] = now
             weights_data["metrics"] = {
@@ -318,9 +431,16 @@ def main(argv: list[str] | None = None) -> int:
                 "logLoss": test_m["logLoss"],
             }
             weights_data["metricsNote"] = (
-                f"重訓後在 {len(test_rows)} 場驗證集上的指標（訓練集 {len(train_rows)} 場）；"
+                f"重訓後在 {len(test_rows)} 場驗證集上的指標（訓練集 {len(train_rows)} 場，"
+                "probit 迴歸，前端公式簡化版）；"
                 "原始 2701 場的指標請見 git 歷史。"
             )
+            if old_m is not None:
+                weights_data["validationComparison"] = {
+                    "old": old_m,
+                    "new": test_m,
+                    "adoptRecommended": adopt,
+                }
             weights_data["trainingDataGames"] = len(rows)
             refit_done = True
 
