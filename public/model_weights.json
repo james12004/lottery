@@ -1,0 +1,127 @@
+{
+  "trainedAt": "2026-12-06T13:59:49.268335+00:00",
+  "seasons": [
+    "2024-25",
+    "2025-26",
+    "2026-27"
+  ],
+  "totalGames": 2701,
+  "trainGames": 2160,
+  "testGames": 541,
+  "metrics": {
+    "accuracy": 0.6876,
+    "brierScore": 0.2005,
+    "logLoss": 0.5857
+  },
+  "weights": {
+    "homeCourtAdvantage": 1.93,
+    "netRatingWeight": 0.575,
+    "homeB2BPenalty": -2.64,
+    "awayB2BPenalty": -0.6,
+    "momentumWeight": 1.53,
+    "efgWeight": 0.02,
+    "gameStdDev": 11.5
+  },
+  "recentBacktest": [
+    {
+      "date": "2026-12-05",
+      "awayTeam": "MEM",
+      "homeTeam": "POR",
+      "awayPts": 102,
+      "homePts": 88,
+      "predictedHomeWinProb": 0.537,
+      "actualHomeWin": false,
+      "correct": false
+    },
+    {
+      "date": "2026-12-05",
+      "awayTeam": "BOS",
+      "homeTeam": "DET",
+      "awayPts": 117,
+      "homePts": 103,
+      "predictedHomeWinProb": 0.512,
+      "actualHomeWin": false,
+      "correct": false
+    },
+    {
+      "date": "2026-12-04",
+      "awayTeam": "SAS",
+      "homeTeam": "DAL",
+      "awayPts": 129,
+      "homePts": 122,
+      "predictedHomeWinProb": 0.332,
+      "actualHomeWin": false,
+      "correct": true
+    },
+    {
+      "date": "2026-12-04",
+      "awayTeam": "PHI",
+      "homeTeam": "ATL",
+      "awayPts": 98,
+      "homePts": 107,
+      "predictedHomeWinProb": 0.599,
+      "actualHomeWin": true,
+      "correct": true
+    },
+    {
+      "date": "2026-12-03",
+      "awayTeam": "WAS",
+      "homeTeam": "MIA",
+      "awayPts": 121,
+      "homePts": 125,
+      "predictedHomeWinProb": 0.755,
+      "actualHomeWin": true,
+      "correct": true
+    },
+    {
+      "date": "2026-12-03",
+      "awayTeam": "CLE",
+      "homeTeam": "CHI",
+      "awayPts": 116,
+      "homePts": 104,
+      "predictedHomeWinProb": 0.486,
+      "actualHomeWin": false,
+      "correct": true
+    },
+    {
+      "date": "2026-12-03",
+      "awayTeam": "UTA",
+      "homeTeam": "POR",
+      "awayPts": 109,
+      "homePts": 118,
+      "predictedHomeWinProb": 0.774,
+      "actualHomeWin": true,
+      "correct": true
+    },
+    {
+      "date": "2026-12-02",
+      "awayTeam": "IND",
+      "homeTeam": "ATL",
+      "awayPts": 127,
+      "homePts": 119,
+      "predictedHomeWinProb": 0.658,
+      "actualHomeWin": false,
+      "correct": false
+    },
+    {
+      "date": "2026-12-02",
+      "awayTeam": "ORL",
+      "homeTeam": "DAL",
+      "awayPts": 104,
+      "homePts": 96,
+      "predictedHomeWinProb": 0.625,
+      "actualHomeWin": false,
+      "correct": false
+    },
+    {
+      "date": "2026-12-02",
+      "awayTeam": "MEM",
+      "homeTeam": "DET",
+      "awayPts": 89,
+      "homePts": 97,
+      "predictedHomeWinProb": 0.556,
+      "actualHomeWin": true,
+      "correct": true
+    }
+  ]
+}

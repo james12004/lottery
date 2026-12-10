@@ -1,0 +1,413 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { BarChart3, Radio, Trophy } from 'lucide-react';
+import { NBA_TEAMS, TEAM_BY_ID, resolveTeamByAbbr, type NBATeam } from './data/teams';
+import {
+  calculateInGameWinProb,
+  calculatePreGameWinProb,
+  type RestStatus,
+} from './lib/probability/situationalModel';
+import {
+  computeRestStatus,
+  fetchNBAInjuries,
+  fetchRecentAndUpcomingScoreboard,
+  type LiveNBAGame,
+  type TeamInjuryReport,
+} from './services/espnApi';
+import {
+  LiveScoreboardBar,
+  type GameCardPrediction,
+} from './components/LiveScoreboardBar';
+import { PreGameView } from './components/PreGameView';
+import { InGameSimulator } from './components/InGameSimulator';
+
+type ActiveTab = 'pregame' | 'live';
+
+export function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('pregame');
+
+  // ESPN Live & Upcoming Scoreboard + Auto Schedule/Injury Intelligence
+  const [games, setGames] = useState<LiveNBAGame[]>([]);
+  const [restByTeam, setRestByTeam] = useState<Record<string, RestStatus>>({});
+  const [playedDatesByTeam, setPlayedDatesByTeam] = useState<Map<string, Set<string>>>(
+    () => new Map()
+  );
+  const [injuriesByTeam, setInjuriesByTeam] = useState<Record<string, TeamInjuryReport>>({});
+  const [loadingGames, setLoadingGames] = useState<boolean>(true);
+  const [apiSource, setApiSource] = useState<'espn-live' | 'fallback'>('espn-live');
+  const [apiError, setApiError] = useState<string | undefined>(undefined);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
+  const [hasInitializedSelection, setHasInitializedSelection] = useState(false);
+
+  // Teams
+  const [awayTeam, setAwayTeam] = useState<NBATeam>(TEAM_BY_ID['LAL'] ?? NBA_TEAMS[0]);
+  const [homeTeam, setHomeTeam] = useState<NBATeam>(TEAM_BY_ID['BOS'] ?? NBA_TEAMS[1]);
+
+  // Manual override state (default false -> uses auto-detected B2B & ESPN injuries)
+  const [isManualOverride, setIsManualOverride] = useState(false);
+  const [isNeutralSite, setIsNeutralSite] = useState(false);
+  const [manualAwayRest, setManualAwayRest] = useState<RestStatus>('normal');
+  const [manualHomeRest, setManualHomeRest] = useState<RestStatus>('normal');
+  const [manualAwayInjury, setManualAwayInjury] = useState(0);
+  const [manualHomeInjury, setManualHomeInjury] = useState(0);
+  const [enableFourFactors, setEnableFourFactors] = useState(true);
+  const [enableMomentum, setEnableMomentum] = useState(true);
+
+  // In-game live state
+  const [awayScore, setAwayScore] = useState(0);
+  const [homeScore, setHomeScore] = useState(0);
+  const [minutesRemaining, setMinutesRemaining] = useState(48);
+  const [isOvertime, setIsOvertime] = useState(false);
+
+  const loadAllIntelligence = useCallback(async () => {
+    setLoadingGames(true);
+    const [scoreboardBundle, injuryReports] = await Promise.all([
+      fetchRecentAndUpcomingScoreboard(),
+      fetchNBAInjuries(),
+    ]);
+    setGames(scoreboardBundle.games);
+    setRestByTeam(scoreboardBundle.restByTeam);
+    setPlayedDatesByTeam(scoreboardBundle.playedDatesByTeam);
+    setInjuriesByTeam(injuryReports);
+    setApiSource(scoreboardBundle.source);
+    setApiError(scoreboardBundle.errorMessage);
+    setLastUpdated(scoreboardBundle.fetchedAt);
+    setLoadingGames(false);
+  }, []);
+
+  useEffect(() => {
+    loadAllIntelligence();
+    const timer = window.setInterval(loadAllIntelligence, 30000);
+    return () => window.clearInterval(timer);
+  }, [loadAllIntelligence]);
+
+  // Auto-select first live or upcoming game on initial load
+  useEffect(() => {
+    if (!hasInitializedSelection && games.length > 0) {
+      const firstFeatured =
+        games.find((g) => g.statusState === 'in') ??
+        games.find((g) => g.statusState === 'pre') ??
+        games[0];
+      if (firstFeatured) {
+        const resolvedAway = resolveTeamByAbbr(firstFeatured.away.espnAbbr);
+        const resolvedHome = resolveTeamByAbbr(firstFeatured.home.espnAbbr);
+        if (resolvedAway) setAwayTeam(resolvedAway);
+        if (resolvedHome) setHomeTeam(resolvedHome);
+        setSelectedGameId(firstFeatured.id);
+        setIsNeutralSite(firstFeatured.neutralSite);
+        setAwayScore(firstFeatured.away.score);
+        setHomeScore(firstFeatured.home.score);
+        setIsOvertime(firstFeatured.period > 4);
+        setMinutesRemaining(firstFeatured.minutesRemaining);
+      }
+      setHasInitializedSelection(true);
+    }
+  }, [games, hasInitializedSelection]);
+
+  const syncedLiveGame = useMemo(
+    () => games.find((g) => g.id === selectedGameId) ?? null,
+    [games, selectedGameId]
+  );
+
+  // Pre-compute Pre-Game Win Probabilities for every game card in the top bar
+  const predictionsByGameId = useMemo<Record<string, GameCardPrediction>>(() => {
+    const map: Record<string, GameCardPrediction> = {};
+    for (const g of games) {
+      const aTeam = resolveTeamByAbbr(g.away.espnAbbr);
+      const hTeam = resolveTeamByAbbr(g.home.espnAbbr);
+      if (!aTeam || !hTeam) continue;
+
+      const aRest =
+        playedDatesByTeam.size > 0
+          ? computeRestStatus(aTeam.id, g.dateKey, playedDatesByTeam)
+          : 'normal';
+      const hRest =
+        playedDatesByTeam.size > 0
+          ? computeRestStatus(hTeam.id, g.dateKey, playedDatesByTeam)
+          : 'normal';
+
+      const aInj = injuriesByTeam[aTeam.id]?.totalImpact ?? 0;
+      const hInj = injuriesByTeam[hTeam.id]?.totalImpact ?? 0;
+
+      const res = calculatePreGameWinProb({
+        homeTeam: hTeam,
+        awayTeam: aTeam,
+        isNeutralSite: g.neutralSite,
+        homeRestStatus: hRest,
+        awayRestStatus: aRest,
+        homeInjuryImpact: hInj,
+        awayInjuryImpact: aInj,
+        enableFourFactors: true,
+        enableMomentum: true,
+      });
+
+      map[g.id] = {
+        awayWinProb: res.awayWinProb,
+        homeWinProb: res.homeWinProb,
+        projectedSpread: res.projectedSpread,
+        awayB2B: aRest === 'b2b',
+        homeB2B: hRest === 'b2b',
+        awayInjuriesCount: injuriesByTeam[aTeam.id]?.players.length ?? 0,
+        homeInjuriesCount: injuriesByTeam[hTeam.id]?.players.length ?? 0,
+      };
+    }
+    return map;
+  }, [games, playedDatesByTeam, injuriesByTeam]);
+
+  // Effective rest & injury values (auto-detected unless manually overridden)
+  const autoAwayRest: RestStatus = useMemo(() => {
+    if (syncedLiveGame && playedDatesByTeam.size > 0) {
+      return computeRestStatus(awayTeam.id, syncedLiveGame.dateKey, playedDatesByTeam);
+    }
+    return restByTeam[awayTeam.id] ?? 'normal';
+  }, [syncedLiveGame, playedDatesByTeam, restByTeam, awayTeam.id]);
+
+  const autoHomeRest: RestStatus = useMemo(() => {
+    if (syncedLiveGame && playedDatesByTeam.size > 0) {
+      return computeRestStatus(homeTeam.id, syncedLiveGame.dateKey, playedDatesByTeam);
+    }
+    return restByTeam[homeTeam.id] ?? 'normal';
+  }, [syncedLiveGame, playedDatesByTeam, restByTeam, homeTeam.id]);
+
+  const autoAwayInjury = injuriesByTeam[awayTeam.id]?.totalImpact ?? 0;
+  const autoHomeInjury = injuriesByTeam[homeTeam.id]?.totalImpact ?? 0;
+
+  const effectiveAwayRest = isManualOverride ? manualAwayRest : autoAwayRest;
+  const effectiveHomeRest = isManualOverride ? manualHomeRest : autoHomeRest;
+  const effectiveAwayInjury = isManualOverride ? manualAwayInjury : autoAwayInjury;
+  const effectiveHomeInjury = isManualOverride ? manualHomeInjury : autoHomeInjury;
+
+  const applyGameToState = useCallback((game: LiveNBAGame) => {
+    const resolvedAway = resolveTeamByAbbr(game.away.espnAbbr);
+    const resolvedHome = resolveTeamByAbbr(game.home.espnAbbr);
+    if (resolvedAway) setAwayTeam(resolvedAway);
+    if (resolvedHome) setHomeTeam(resolvedHome);
+
+    setIsManualOverride(false);
+    setIsNeutralSite(game.neutralSite);
+    setSelectedGameId(game.id);
+
+    if (game.statusState === 'in' || game.statusState === 'post') {
+      setAwayScore(game.away.score);
+      setHomeScore(game.home.score);
+      setIsOvertime(game.period > 4);
+      setMinutesRemaining(game.minutesRemaining);
+      setActiveTab('live');
+    } else {
+      setAwayScore(0);
+      setHomeScore(0);
+      setIsOvertime(false);
+      setMinutesRemaining(48);
+      setActiveTab('pregame');
+    }
+  }, []);
+
+  const preGameAnalysis = useMemo(
+    () =>
+      calculatePreGameWinProb({
+        homeTeam,
+        awayTeam,
+        isNeutralSite,
+        homeRestStatus: effectiveHomeRest,
+        awayRestStatus: effectiveAwayRest,
+        homeInjuryImpact: effectiveHomeInjury,
+        awayInjuryImpact: effectiveAwayInjury,
+        enableFourFactors,
+        enableMomentum,
+      }),
+    [
+      homeTeam,
+      awayTeam,
+      isNeutralSite,
+      effectiveHomeRest,
+      effectiveAwayRest,
+      effectiveHomeInjury,
+      effectiveAwayInjury,
+      enableFourFactors,
+      enableMomentum,
+    ]
+  );
+
+  const inGameAnalysis = useMemo(
+    () =>
+      calculateInGameWinProb({
+        preGameSpread: preGameAnalysis.projectedSpread,
+        homeScore,
+        awayScore,
+        minutesRemaining,
+        isOvertime,
+      }),
+    [preGameAnalysis.projectedSpread, homeScore, awayScore, minutesRemaining, isOvertime]
+  );
+
+  const handleSwapTeams = () => {
+    setAwayTeam(homeTeam);
+    setHomeTeam(awayTeam);
+    if (isManualOverride) {
+      setManualAwayRest(manualHomeRest);
+      setManualHomeRest(manualAwayRest);
+      setManualAwayInjury(manualHomeInjury);
+      setManualHomeInjury(manualAwayInjury);
+    }
+  };
+
+  const enterManualOverride = () => {
+    if (!isManualOverride) {
+      setManualAwayRest(autoAwayRest);
+      setManualHomeRest(autoHomeRest);
+      setManualAwayInjury(autoAwayInjury);
+      setManualHomeInjury(autoHomeInjury);
+      setIsManualOverride(true);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100">
+      {/* Header */}
+      <header className="border-b border-slate-800 bg-slate-950/90 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400 ring-1 ring-amber-500/30">
+              <Trophy className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-lg font-extrabold tracking-tight text-white sm:text-xl">
+                NBA 勝率情勢分析引擎
+              </h1>
+              <p className="text-xs text-slate-400">
+                自動整合 ESPN 近期賽程、B2B 疲勞與傷兵名單 × 即時賽況勝率
+              </p>
+            </div>
+          </div>
+
+          {/* Mode Tabs */}
+          <div className="flex rounded-xl border border-slate-800 bg-slate-900 p-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('pregame')}
+              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition sm:text-sm ${
+                activeTab === 'pregame'
+                  ? 'bg-amber-500 text-slate-950 shadow'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <BarChart3 className="h-4 w-4" />
+              賽前情勢預測
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('live')}
+              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition sm:text-sm ${
+                activeTab === 'live'
+                  ? 'bg-rose-500 text-white shadow'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Radio className="h-4 w-4" />
+              即時賽況勝率
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Live & Upcoming ESPN Scoreboard Strip with Auto Pre-Game Predictions */}
+      <LiveScoreboardBar
+        games={games}
+        predictionsByGameId={predictionsByGameId}
+        loading={loadingGames}
+        source={apiSource}
+        errorMessage={apiError}
+        selectedGameId={selectedGameId}
+        lastUpdated={lastUpdated}
+        onRefresh={loadAllIntelligence}
+        onSelectGame={applyGameToState}
+      />
+
+      {/* Main Content */}
+      <main className="mx-auto max-w-7xl px-4 py-6">
+        {activeTab === 'pregame' ? (
+          <PreGameView
+            awayTeam={awayTeam}
+            homeTeam={homeTeam}
+            onChangeAwayTeam={(t) => {
+              setSelectedGameId(null);
+              setIsManualOverride(false);
+              setAwayTeam(t);
+            }}
+            onChangeHomeTeam={(t) => {
+              setSelectedGameId(null);
+              setIsManualOverride(false);
+              setHomeTeam(t);
+            }}
+            onSwapTeams={handleSwapTeams}
+            isNeutralSite={isNeutralSite}
+            onChangeNeutralSite={(v) => {
+              enterManualOverride();
+              setIsNeutralSite(v);
+            }}
+            awayRestStatus={effectiveAwayRest}
+            homeRestStatus={effectiveHomeRest}
+            onChangeAwayRestStatus={(v) => {
+              enterManualOverride();
+              setManualAwayRest(v);
+            }}
+            onChangeHomeRestStatus={(v) => {
+              enterManualOverride();
+              setManualHomeRest(v);
+            }}
+            awayInjuryImpact={effectiveAwayInjury}
+            homeInjuryImpact={effectiveHomeInjury}
+            onChangeAwayInjuryImpact={(v) => {
+              enterManualOverride();
+              setManualAwayInjury(v);
+            }}
+            onChangeHomeInjuryImpact={(v) => {
+              enterManualOverride();
+              setManualHomeInjury(v);
+            }}
+            awayInjuryReport={injuriesByTeam[awayTeam.id]}
+            homeInjuryReport={injuriesByTeam[homeTeam.id]}
+            isManualOverride={isManualOverride}
+            onResetToAuto={() => {
+              setIsManualOverride(false);
+              setIsNeutralSite(syncedLiveGame?.neutralSite ?? false);
+              setEnableFourFactors(true);
+              setEnableMomentum(true);
+            }}
+            enableFourFactors={enableFourFactors}
+            onChangeEnableFourFactors={setEnableFourFactors}
+            enableMomentum={enableMomentum}
+            onChangeEnableMomentum={setEnableMomentum}
+            analysis={preGameAnalysis}
+            onGoToLiveSimulator={() => setActiveTab('live')}
+          />
+        ) : (
+          <InGameSimulator
+            awayTeam={awayTeam}
+            homeTeam={homeTeam}
+            awayScore={awayScore}
+            homeScore={homeScore}
+            onChangeAwayScore={setAwayScore}
+            onChangeHomeScore={setHomeScore}
+            minutesRemaining={minutesRemaining}
+            onChangeMinutesRemaining={setMinutesRemaining}
+            isOvertime={isOvertime}
+            onChangeIsOvertime={setIsOvertime}
+            preGameSpread={preGameAnalysis.projectedSpread}
+            analysis={inGameAnalysis}
+            syncedLiveGame={syncedLiveGame}
+            onSyncFromLiveGame={() => syncedLiveGame && applyGameToState(syncedLiveGame)}
+            onResetSimulator={() => {
+              setAwayScore(0);
+              setHomeScore(0);
+              setIsOvertime(false);
+              setMinutesRemaining(48);
+            }}
+          />
+        )}
+      </main>
+    </div>
+  );
+}
+
+export default App;
