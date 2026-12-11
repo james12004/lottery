@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, History, Trophy, X } from 'lucide-react';
+import { BarChart3, History, ListOrdered, Trophy, X } from 'lucide-react';
 import { NBA_TEAMS, TEAM_BY_ID, resolveTeamByAbbr, type NBATeam } from './data/teams';
 import {
   calculatePreGameWinProb,
@@ -38,10 +38,11 @@ import {
   LiveScoreboardBar,
   type GameCardPrediction,
 } from './components/LiveScoreboardBar';
+import { PickListView } from './components/PickListView';
 import { PreGameView } from './components/PreGameView';
 import { PredictionHistoryView } from './components/PredictionHistoryView';
 
-type ActiveTab = 'pregame' | 'history';
+type ActiveTab = 'picks' | 'pregame' | 'history';
 
 /** 賽程列的比賽日期（YYYY-MM-DD），預測紀錄的 id 與結算都用它對齊。 */
 function gameDateOf(game: LiveNBAGame): string {
@@ -49,7 +50,8 @@ function gameDateOf(game: LiveNBAGame): string {
 }
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<ActiveTab>('pregame');
+  // 大改計畫任務 1：打開就是今日清單（選誰＋機率），舊頁面保留在其他分頁。
+  const [activeTab, setActiveTab] = useState<ActiveTab>('picks');
 
   // ESPN Live & Upcoming Scoreboard + Auto Schedule/Injury Intelligence
   const [games, setGames] = useState<LiveNBAGame[]>([]);
@@ -466,7 +468,7 @@ export function App() {
                 NBA 勝率情勢分析引擎
               </h1>
               <p className="text-xs text-slate-400">
-                自動整合 ESPN 近期賽程、B2B 疲勞與傷兵名單 × 賽前勝率與運彩對照
+                打開就有今天每一場的勝率清單：選誰、贏的機率幾%（含賽前預測與運彩對照）
               </p>
             </div>
           </div>
@@ -475,10 +477,22 @@ export function App() {
           <div className="flex rounded-xl border border-slate-800 bg-slate-900 p-1">
             <button
               type="button"
+              onClick={() => setActiveTab('picks')}
+              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition sm:text-sm ${
+                activeTab === 'picks'
+                  ? 'bg-amber-500 text-slate-950 shadow'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <ListOrdered className="h-4 w-4" />
+              今日清單
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveTab('pregame')}
               className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition sm:text-sm ${
                 activeTab === 'pregame'
-                  ? 'bg-amber-500 text-slate-950 shadow'
+                  ? 'bg-slate-100 text-slate-950 shadow'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
@@ -501,22 +515,41 @@ export function App() {
         </div>
       </header>
 
-      {/* Live & Upcoming ESPN Scoreboard Strip with Auto Pre-Game Predictions */}
-      <LiveScoreboardBar
-        games={games}
-        predictionsByGameId={predictionsByGameId}
-        loading={loadingGames}
-        source={apiSource}
-        errorMessage={apiError}
-        selectedGameId={selectedGameId}
-        lastUpdated={lastUpdated}
-        onRefresh={loadAllIntelligence}
-        onSelectGame={applyGameToState}
-      />
+      {/* 賽程列是舊頁面的選比賽工具；今日清單是大門，不讓它擋在清單前面。 */}
+      {activeTab !== 'picks' && (
+        <LiveScoreboardBar
+          games={games}
+          predictionsByGameId={predictionsByGameId}
+          loading={loadingGames}
+          source={apiSource}
+          errorMessage={apiError}
+          selectedGameId={selectedGameId}
+          lastUpdated={lastUpdated}
+          onRefresh={loadAllIntelligence}
+          onSelectGame={applyGameToState}
+        />
+      )}
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 py-6">
-        {activeTab === 'history' ? (
+        {activeTab === 'picks' ? (
+          <PickListView
+            games={games}
+            predictionsByGameId={predictionsByGameId}
+            loading={loadingGames}
+            source={apiSource}
+            errorMessage={apiError}
+            lastUpdated={lastUpdated}
+            onRefresh={loadAllIntelligence}
+            onSelectGame={(game) => {
+              applyGameToState(game);
+              setActiveTab('pregame');
+            }}
+            modelTrainedAt={TRAINED_MODEL_TRAINED_AT}
+            modelBaseVersion={TRAINED_MODEL_BASE_VERSION}
+            modelTotalGames={TRAINED_MODEL_TOTAL_GAMES}
+          />
+        ) : activeTab === 'history' ? (
           <PredictionHistoryView records={history} onRecordsChange={setHistory} />
         ) : (
           <>
