@@ -51,7 +51,6 @@ interface PreGameViewProps {
   analysis: PreGameAnalysis;
   /** 訓練權重的訓練時間（例如 2026-12-06），顯示在勝率條下方。 */
   modelTrainedAt?: string;
-  onGoToLiveSimulator: () => void;
   /** 運彩對照用的比賽 key（預測紀錄 id），盤口與快照都用它對齊。 */
   sportslotteryGameKey: string;
   /** 運彩對照用的比賽日期（YYYY-MM-DD）。 */
@@ -103,7 +102,6 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
   onChangeEnableMomentum,
   analysis,
   modelTrainedAt,
-  onGoToLiveSimulator,
   sportslotteryGameKey,
   sportslotteryGameDate,
   parlayGames,
@@ -541,14 +539,6 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
               })}
             </div>
           </div>
-
-          <button
-            type="button"
-            onClick={onGoToLiveSimulator}
-            className="mt-5 w-full rounded-xl bg-amber-500 px-4 py-2.5 text-sm font-bold text-slate-950 transition hover:bg-amber-400"
-          >
-            切換至「即時賽況勝率追蹤」 →
-          </button>
         </div>
       </div>
 
