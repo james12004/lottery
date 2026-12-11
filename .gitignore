@@ -1,0 +1,4 @@
+data/state.json
+data/predictions.json
+data/page_preview.html
+__pycache__/
