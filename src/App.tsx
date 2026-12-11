@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, History, Radio, Trophy, X } from 'lucide-react';
+import { BarChart3, History, Trophy, X } from 'lucide-react';
 import { NBA_TEAMS, TEAM_BY_ID, resolveTeamByAbbr, type NBATeam } from './data/teams';
 import {
-  calculateInGameWinProb,
   calculatePreGameWinProb,
   type RestStatus,
 } from './lib/probability/situationalModel';
@@ -38,10 +37,9 @@ import {
   type GameCardPrediction,
 } from './components/LiveScoreboardBar';
 import { PreGameView } from './components/PreGameView';
-import { InGameSimulator } from './components/InGameSimulator';
 import { PredictionHistoryView } from './components/PredictionHistoryView';
 
-type ActiveTab = 'pregame' | 'live' | 'history';
+type ActiveTab = 'pregame' | 'history';
 
 /** 賽程列的比賽日期（YYYY-MM-DD），預測紀錄的 id 與結算都用它對齊。 */
 function gameDateOf(game: LiveNBAGame): string {
@@ -103,12 +101,6 @@ export function App() {
   const [enableFourFactors, setEnableFourFactors] = useState(true);
   const [enableMomentum, setEnableMomentum] = useState(true);
 
-  // In-game live state
-  const [awayScore, setAwayScore] = useState(0);
-  const [homeScore, setHomeScore] = useState(0);
-  const [minutesRemaining, setMinutesRemaining] = useState(48);
-  const [isOvertime, setIsOvertime] = useState(false);
-
   const loadAllIntelligence = useCallback(async () => {
     setLoadingGames(true);
     const [scoreboardBundle, injuryReports] = await Promise.all([
@@ -145,10 +137,6 @@ export function App() {
         if (resolvedHome) setHomeTeam(resolvedHome);
         setSelectedGameId(firstFeatured.id);
         setIsNeutralSite(firstFeatured.neutralSite);
-        setAwayScore(firstFeatured.away.score);
-        setHomeScore(firstFeatured.home.score);
-        setIsOvertime(firstFeatured.period > 4);
-        setMinutesRemaining(firstFeatured.minutesRemaining);
       }
       setHasInitializedSelection(true);
     }
@@ -327,17 +315,6 @@ export function App() {
     setIsNeutralSite(game.neutralSite);
     setSelectedGameId(game.id);
 
-    if (game.statusState === 'in' || game.statusState === 'post') {
-      setAwayScore(game.away.score);
-      setHomeScore(game.home.score);
-      setIsOvertime(game.period > 4);
-      setMinutesRemaining(game.minutesRemaining);
-    } else {
-      setAwayScore(0);
-      setHomeScore(0);
-      setIsOvertime(false);
-      setMinutesRemaining(48);
-    }
     // Selecting a game never switches tabs on its own. Tell the user
     // what was selected and let them choose where to look next.
     const matchup =
@@ -347,8 +324,8 @@ export function App() {
     setSelectionNotice({
       text:
         game.statusState === 'pre'
-          ? `已選取 ${matchup}（尚未開賽）。下方是這場的賽前預測，也可以切到「即時賽況勝率」等開賽後追蹤。`
-          : `已選取 ${matchup}。比分已同步到即時模擬器，切到「即時賽況勝率」就能看到即時勝率。`,
+          ? `已選取 ${matchup}（尚未開賽）。下方是這場的賽前預測。`
+          : `已選取 ${matchup}。下方是這場的賽前預測；比賽結果會自動記進預測紀錄。`,
       gameStatus: game.statusState,
     });
   }, []);
@@ -408,18 +385,6 @@ export function App() {
     if (next !== historyRef.current) setHistory(next);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preGameAnalysis, selectedGameId]);
-
-  const inGameAnalysis = useMemo(
-    () =>
-      calculateInGameWinProb({
-        preGameSpread: preGameAnalysis.projectedSpread,
-        homeScore,
-        awayScore,
-        minutesRemaining,
-        isOvertime,
-      }),
-    [preGameAnalysis.projectedSpread, homeScore, awayScore, minutesRemaining, isOvertime]
-  );
 
   // 運彩對照用的比賽 key：有選賽程比賽時用該場的紀錄 id，
   // 手動選隊時用手動對戰 id（與預測紀錄的 id 規則相同）。
@@ -499,7 +464,7 @@ export function App() {
                 NBA 勝率情勢分析引擎
               </h1>
               <p className="text-xs text-slate-400">
-                自動整合 ESPN 近期賽程、B2B 疲勞與傷兵名單 × 即時賽況勝率
+                自動整合 ESPN 近期賽程、B2B 疲勞與傷兵名單 × 賽前勝率與運彩對照
               </p>
             </div>
           </div>
@@ -517,18 +482,6 @@ export function App() {
             >
               <BarChart3 className="h-4 w-4" />
               賽前情勢預測
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('live')}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-bold transition sm:text-sm ${
-                activeTab === 'live'
-                  ? 'bg-rose-500 text-white shadow'
-                  : 'text-slate-300 hover:text-white'
-              }`}
-            >
-              <Radio className="h-4 w-4" />
-              即時賽況勝率
             </button>
             <button
               type="button"
@@ -569,23 +522,13 @@ export function App() {
           <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
             <span>{selectionNotice.text}</span>
             <span className="flex items-center gap-2">
-              {selectionNotice.gameStatus === 'pre' ? (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('pregame')}
-                  className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
-                >
-                  查看賽前預測
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('live')}
-                  className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
-                >
-                  查看即時勝率 →
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setActiveTab('pregame')}
+                className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-amber-400"
+              >
+                查看賽前預測
+              </button>
               <button
                 type="button"
                 onClick={() => setSelectionNotice(null)}
@@ -598,8 +541,13 @@ export function App() {
             </span>
           </div>
         )}
-        {activeTab === 'pregame' ? (
-          <PreGameView
+        {/*
+          即時賽況勝率分頁暫時拿掉（2026-12-11，專心做賽前投注）。
+          元件還在 src/components/InGameSimulator.tsx，連同測試都保留；
+          要加回來只要恢復分頁按鈕、把 'live' 加回 ActiveTab、
+          並在這裡恢復掛載。
+        */}
+        <PreGameView
             awayTeam={awayTeam}
             homeTeam={homeTeam}
             onChangeAwayTeam={(t) => {
@@ -656,36 +604,11 @@ export function App() {
             onChangeEnableMomentum={setEnableMomentum}
             analysis={preGameAnalysis}
             modelTrainedAt={TRAINED_MODEL_TRAINED_AT}
-            onGoToLiveSimulator={() => setActiveTab('live')}
             sportslotteryGameKey={sportslotteryGameKey}
             sportslotteryGameDate={sportslotteryGameDate}
             parlayGames={parlayGames}
             onSportslotterySnapshotChange={handleSportslotterySnapshotChange}
           />
-        ) : (
-          <InGameSimulator
-            awayTeam={awayTeam}
-            homeTeam={homeTeam}
-            awayScore={awayScore}
-            homeScore={homeScore}
-            onChangeAwayScore={setAwayScore}
-            onChangeHomeScore={setHomeScore}
-            minutesRemaining={minutesRemaining}
-            onChangeMinutesRemaining={setMinutesRemaining}
-            isOvertime={isOvertime}
-            onChangeIsOvertime={setIsOvertime}
-            preGameSpread={preGameAnalysis.projectedSpread}
-            analysis={inGameAnalysis}
-            syncedLiveGame={syncedLiveGame}
-            onSyncFromLiveGame={() => syncedLiveGame && applyGameToState(syncedLiveGame)}
-            onResetSimulator={() => {
-              setAwayScore(0);
-              setHomeScore(0);
-              setIsOvertime(false);
-              setMinutesRemaining(48);
-            }}
-          />
-        )}
           </>
         )}
       </main>
