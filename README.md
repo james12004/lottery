@@ -37,6 +37,8 @@ npm.cmd install
 npm.cmd run dev
 ```
 
+也可以點兩下 `start.bat`（做的事跟 `npm.cmd run dev` 一樣）。
+
 啟動後在瀏覽器打開終端機顯示的網址，通常是：
 
 ```text
@@ -88,11 +90,29 @@ npm.cmd run test
 
 ## 模型與訓練
 
+### 訓練資料
+
+訓練資料已經在 repo 裡，不用下載就能訓練：
+
+- `backend/historical_features_train.csv`：2460 場（2024-25＋2025-26）
+- `backend/historical_features_test.csv`：336 場（2026-27 到 2026-12-06）
+- `backend/historical_features_all.csv`：2802 場（全部三季）
+
+要重建或更新資料，跑 `backend\build_historical_features.py`（需要 pandas；
+從 Kaggle `eoinamoore/historical-nba-data-and-player-box-scores` 公開數據集下載，
+不用登入；約慢一天）：
+
+```bat
+:: 先去 Kaggle 下載 Games.csv 與 TeamStatistics.csv，再重建特徵
+:: （輸出到暫存目錄，確認沒問題再複製到 backend，不要直接蓋掉 repo 裡的歷史檔）
+python backend\build_historical_features.py --games Games.csv --team-stats TeamStatistics.csv --out-dir %TEMP%\rebuild
+```
+
 ### 權重檔案
 
 - 權重來源是 `backend/model_weights.json`（訓練日期、2701 場、準確率 68.76%、Brier 0.2005、logLoss 0.5857，以及主場 1.93、Net 評分 0.575、B2B、動能、eFG 等係數）。
 - 前端用的是它的副本 `src/data/model_weights.json`，由 `src/lib/probability/trainedWeights.ts` 讀取；`src/lib/probability/situationalModel.ts` 不再寫死主場優勢等數字。
-- 重新訓練後，請同步副本再測試：
+- 重新訓練後，請同步副本再測試（用 `train.bat` 訓練的話，同步與檢查都自動做，不用手動打）：
 
 ```bat
 copy backend\model_weights.json src\data\model_weights.json
@@ -156,6 +176,15 @@ python backend\train.py --input backend\sample_training_data.csv --dry-run
 3. **之後 App 每天自動學**：大約每 100 場新比賽，再手動做一次完整重訓。
 
 下面照順序做。需要判斷的地方，不用自己對門檻——把跑出來的結果貼給 Muse 看。
+
+### 最快的做法：跑 train.bat
+
+第一次訓練不用一步一步打指令，點兩下 `train.bat`（或在專案資料夾裡打
+`train.bat`）就好，它會照順序跑完：回測 → 驗證 → 重訓 → 同步前端 →
+建置測試，中間出錯就自己停下來告訴你。跑完再點兩下 `start.bat` 開網頁，
+權重已經連上了（頁面上的模型版本會變成新的）。
+
+下面第 0～3 步是同樣的流程拆開寫，`train.bat` 出問題時再一行一行手動跑。
 
 ### 第 0 步：先把最新程式抓下來
 

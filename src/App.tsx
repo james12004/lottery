@@ -6,6 +6,8 @@ import {
   type RestStatus,
 } from './lib/probability/situationalModel';
 import {
+  TRAINED_MODEL_BASE_VERSION,
+  TRAINED_MODEL_TOTAL_GAMES,
   TRAINED_MODEL_TRAINED_AT,
   TRAINED_MODEL_WEIGHTS,
 } from './lib/probability/trainedWeights';
@@ -604,6 +606,8 @@ export function App() {
             onChangeEnableMomentum={setEnableMomentum}
             analysis={preGameAnalysis}
             modelTrainedAt={TRAINED_MODEL_TRAINED_AT}
+            modelBaseVersion={TRAINED_MODEL_BASE_VERSION}
+            modelTotalGames={TRAINED_MODEL_TOTAL_GAMES}
             sportslotteryGameKey={sportslotteryGameKey}
             sportslotteryGameDate={sportslotteryGameDate}
             parlayGames={parlayGames}

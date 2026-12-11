@@ -45,6 +45,8 @@ export interface TrainedModelFile {
   weights: ModelWeights;
   calibration?: ModelCalibration;
   recentBacktest?: BacktestGame[];
+  /** 重訓時 train.py 寫入的實際訓練場數（例如 2802）；舊權重檔沒有這個欄位。 */
+  trainingDataGames?: number;
   /**
    * 訓練模式。持續學習的起始權重由 train.py --refit-weights 寫入
    * "continuous-learning-base-v1"；舊權重檔沒有這個欄位時視為 "legacy-2026-12-06"。
@@ -108,6 +110,18 @@ export const TRAINED_MODEL_BASE_VERSION: string =
   typeof parsed.baseVersion === 'string' && parsed.baseVersion.length > 0
     ? parsed.baseVersion
     : 'legacy-2026-12-06';
+
+/**
+ * 訓練場數：優先用重訓時 train.py 寫入的 trainingDataGames（實際訓練場數，
+ * 例如 2802）；舊權重檔沒有它時退回 totalGames（2701）；都沒有時退回 2701。
+ * 注意：train.py 重訓時不會改 totalGames，只寫 trainingDataGames，
+ * 所以這裡一定要優先讀 trainingDataGames，否則重訓後場數不會變。
+ */
+export const TRAINED_MODEL_TOTAL_GAMES: number = isFiniteNumber(parsed.trainingDataGames)
+  ? parsed.trainingDataGames
+  : isFiniteNumber(parsed.totalGames)
+    ? parsed.totalGames
+    : 2701;
 
 export const TRAINED_MODEL_METRICS = parsed.metrics ?? null;
 
