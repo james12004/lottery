@@ -1,4 +1,5 @@
 data/state.json
 data/predictions.json
+data/bpi_log.json
 data/page_preview.html
 __pycache__/
