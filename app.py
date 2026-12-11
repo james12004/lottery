@@ -15,13 +15,14 @@ NBA 今日勝率清單
 模型（白話）：
   每隊有一個強弱評分。打完一場，贏的加分、輸的扣分，
   贏強隊加得多、輸弱隊扣得多，贏越多分調整越大。
-  主場有加分；昨天有打球（背靠背）的隊伍扣分。
+  主場有加分；休息越少扣分越多（昨天有打扣最多、休息一天扣少一點）。
   兩隊評分差換算成勝率與預測贏幾分；
   預測總分用兩隊的得分率與失分率估計。
-  參數用 2024-25、2025-26 兩季 2,460 場調好，
-  再用 2026-27 前 342 場考試（考試只考一次、不挑參數）：
-  猜對 64.9%、log loss 0.6227、Brier 0.2167，
+  參數用前 2,460 場調好（只看調參段成績），
+  再用後 342 場考試（考試只考一次、不挑參數）：
+  猜對 66.1%、log loss 0.6232、Brier 0.2171，
   「永遠猜主隊贏」只有 51.2%。
+  另外每天收集 ESPN 的勝率預測存檔，累積資料之後驗證它能不能幫忙。
 """
 
 import argparse
@@ -40,22 +41,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 # ---------------------------------------------------------------- 模型參數
-# 用 2,460 場調參段挑出（只看調參段 log loss），342 場考試段未參與挑選。
-K_FACTOR = 8.0          # 每場比賽評分調整速度
-HOME_ADV = 25.0         # 主場優勢（評分點）
-B2B_PENALTY = 35.0      # 背靠背扣分（評分點）
+# 用前 2,460 場調參段挑出（時間序驗證，只看調參段 log loss），
+# 後 342 場考試段未參與挑選。加強紀錄（2026-12-11）：
+# 休息天數分級（0 天扣 25、1 天扣 10）與參數再調，驗證 log loss
+# 0.5954 -> 0.5942、猜對 68.6% -> 69.0%；比賽密度與機率收縮驗證無進步，未採用。
+K_FACTOR = 10.0         # 每場比賽評分調整速度
+HOME_ADV = 35.0         # 主場優勢（評分點）
+B2B_PENALTY = 25.0      # 休息 0 天（背靠背）扣分（評分點）
+REST1_PENALTY = 10.0    # 休息 1 天扣分（評分點）
 SEASON_CARRY = 0.45     # 新球季評分保留比例（其餘拉回平均）
-PROB_SCALE = 280.0      # 評分差換算勝率的比例
-MARGIN_COEF = 0.069212  # 評分差換算預測分差（分/評分點）
+PROB_SCALE = 300.0      # 評分差換算勝率的比例
+MARGIN_COEF = 0.06      # 評分差換算預測分差（分/評分點）
 TOTAL_ALPHA = 0.09      # 得分/失分率更新速度
 TOTAL_SHRINK = 1.1      # 總分預測放大係數
 LEAGUE_PTS = 114.0      # 聯盟平均單隊得分（初始值）
 BASE_RATING = 1500.0
 
-MODEL_VERSION = "elo-2026-12-11"
+MODEL_VERSION = "elo2-2026-12-11"
 EXAM = {
-    "games": 342, "accuracy": 0.649, "logloss": 0.6227, "brier": 0.2167,
-    "always_home": 0.512, "margin_mae": 11.13, "total_mae": 15.00,
+    "games": 342, "accuracy": 0.661, "logloss": 0.6232, "brier": 0.2171,
+    "always_home": 0.512, "margin_mae": 11.17, "total_mae": 15.00,
 }
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -63,6 +68,7 @@ DATA_DIR = BASE_DIR / "data"
 SEED_CSV = DATA_DIR / "seed_games.csv"
 STATE_FILE = DATA_DIR / "state.json"
 PRED_FILE = DATA_DIR / "predictions.json"
+BPI_FILE = DATA_DIR / "bpi_log.json"
 
 TAIPEI = timezone(timedelta(hours=8))
 EASTERN = timezone(timedelta(hours=-5))  # 日期歸屬用近似值即可
@@ -127,14 +133,23 @@ def regress_to_mean(state):
             state[key][t] = LEAGUE_PTS + 0.7 * (state[key][t] - LEAGUE_PTS)
 
 
-def rating_diff(state, home, away, home_b2b, away_b2b):
+def rest_penalty(rest_days):
+    """休息天數扣分：0 天（背靠背）扣最多，1 天扣少一點，2 天以上不扣。"""
+    if rest_days <= 0:
+        return B2B_PENALTY
+    if rest_days == 1:
+        return REST1_PENALTY
+    return 0.0
+
+
+def rating_diff(state, home, away, home_rest, away_rest):
     rh = state["ratings"].get(home, BASE_RATING)
     ra = state["ratings"].get(away, BASE_RATING)
-    return rh - ra + HOME_ADV + B2B_PENALTY * (away_b2b - home_b2b)
+    return rh - ra + HOME_ADV + rest_penalty(away_rest) - rest_penalty(home_rest)
 
 
-def predict(state, home, away, home_b2b, away_b2b):
-    diff = rating_diff(state, home, away, home_b2b, away_b2b)
+def predict(state, home, away, home_rest, away_rest):
+    diff = rating_diff(state, home, away, home_rest, away_rest)
     p_home = 1.0 / (1.0 + 10.0 ** (-diff / PROB_SCALE))
     margin = diff * MARGIN_COEF  # 正數 = 主隊預測贏幾分
     ho = state["off"].get(home, LEAGUE_PTS)
@@ -146,14 +161,14 @@ def predict(state, home, away, home_b2b, away_b2b):
     return p_home, margin, total
 
 
-def apply_result(state, home, away, home_pts, away_pts, home_b2b, away_b2b, date_et):
+def apply_result(state, home, away, home_pts, away_pts, home_rest, away_rest, date_et):
     """一場打完：更新評分與得分/失分率。"""
     season = season_of(date_et)
     if state["season"] is not None and season != state["season"]:
         regress_to_mean(state)
     state["season"] = season
 
-    diff = rating_diff(state, home, away, home_b2b, away_b2b)
+    diff = rating_diff(state, home, away, home_rest, away_rest)
     p_home = 1.0 / (1.0 + 10.0 ** (-diff / PROB_SCALE))
     y = 1.0 if home_pts > away_pts else 0.0
     win_diff = diff if y else -diff
@@ -174,14 +189,22 @@ def seed_from_history(state):
     """第一次執行：重播歷史種子資料，建立目前評分。"""
     if state.get("seeded") or not SEED_CSV.exists():
         return
+    last_played = {}
     with open(SEED_CSV, "r", encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
             date_et = datetime.strptime(row["date"], "%Y-%m-%d").date()
+
+            def rest(team):
+                prev = last_played.get(team)
+                return (date_et - prev).days - 1 if prev else 4
+
             apply_result(
                 state, row["home"], row["away"],
                 int(row["home_pts"]), int(row["away_pts"]),
-                int(row["home_b2b"]), int(row["away_b2b"]), date_et,
+                rest(row["home"]), rest(row["away"]), date_et,
             )
+            last_played[row["home"]] = date_et
+            last_played[row["away"]] = date_et
             key = "%s|%s|%s" % (row["date"], row["away"], row["home"])
             state["processed_keys"].append(key)
     state["seeded"] = True
@@ -259,9 +282,12 @@ def fetch_schedule(state):
 
 
 # ---------------------------------------------------------------- 更新流程
-def is_b2b(team, game_date_et, team_dates):
+def rest_days(team, game_date_et, team_dates):
+    """距上一場休息幾天（0 = 背靠背）。查不到上一場就當休息充足。"""
     prev = [d for d in team_dates.get(team, []) if d < game_date_et]
-    return bool(prev) and (game_date_et - max(prev)).days == 1
+    if not prev:
+        return 4
+    return (game_date_et - max(prev)).days - 1
 
 
 def update(state, predictions, events):
@@ -291,8 +317,8 @@ def update(state, predictions, events):
         date_et = datetime.strptime(e["date_et"], "%Y-%m-%d").date()
         apply_result(
             state, e["home"], e["away"], e["home_score"], e["away_score"],
-            1 if is_b2b(e["home"], date_et, team_dates) else 0,
-            1 if is_b2b(e["away"], date_et, team_dates) else 0,
+            rest_days(e["home"], date_et, team_dates),
+            rest_days(e["away"], date_et, team_dates),
             date_et,
         )
         processed_ids.add(e["id"])
@@ -316,8 +342,8 @@ def update(state, predictions, events):
         date_et = datetime.strptime(e["date_et"], "%Y-%m-%d").date()
         p_home, margin, total = predict(
             state, e["home"], e["away"],
-            1 if is_b2b(e["home"], date_et, team_dates) else 0,
-            1 if is_b2b(e["away"], date_et, team_dates) else 0,
+            rest_days(e["home"], date_et, team_dates),
+            rest_days(e["away"], date_et, team_dates),
         )
         pick = e["home"] if p_home >= 0.5 else e["away"]
         pred = {
@@ -335,6 +361,55 @@ def update(state, predictions, events):
     state["processed_ids"] = sorted(processed_ids)
     state["processed_keys"] = sorted(processed_keys)
     return state, predictions
+
+
+# ---------------------------------------------------------------- ESPN 預測收集
+def fetch_espn_projection(game_id):
+    """抓 ESPN 對這場比賽的勝率預測（主隊勝率 0~1）。抓不到回傳 None。"""
+    url = ("https://site.api.espn.com/apis/site/v2/sports/basketball/"
+           "nba/summary?event=%s" % game_id)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = json.load(resp)
+    proj = data["predictor"]["homeTeam"]["gameProjection"]
+    return float(proj) / 100.0
+
+
+def collect_bpi(events, predictions, bpi_log):
+    """收集 ESPN 對未開打比賽的勝率預測，只存檔、不影響目前預測。
+
+    累積資料之後驗證 ESPN 預測能不能幫忙。抓取失敗就跳過，不影響主流程。
+    """
+    known = {row["game_id"] for row in bpi_log}
+    now = datetime.now(timezone.utc)
+    targets = []
+    for e in events:
+        if e["state"] != "pre" or e["id"] in known:
+            continue
+        tip = datetime.fromisoformat(e["tip_utc"])
+        if tip < now - timedelta(hours=6) or tip > now + timedelta(hours=36):
+            continue
+        targets.append(e)
+    if not targets:
+        return bpi_log
+
+    def grab(e):
+        try:
+            return e, fetch_espn_projection(e["id"])
+        except Exception:
+            return e, None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for e, prob in pool.map(grab, targets):
+            if prob is None:
+                continue
+            bpi_log.append({
+                "game_id": e["id"], "tip_utc": e["tip_utc"],
+                "home": e["home"], "away": e["away"],
+                "espn_home_prob": round(prob, 4),
+                "fetched_at": now.isoformat(),
+            })
+    return bpi_log
 
 
 # ---------------------------------------------------------------- 網頁
@@ -517,9 +592,9 @@ def render_page(state, predictions, events):
 %(fin_section)s
 <footer>
 模型 %(version)s：每隊一個強弱評分，打完一場就調整（贏強隊加得多、輸弱隊扣得多），
-主場加分、背靠背扣分，評分差換算勝率與分差；總分用兩隊得分/失分率估計。<br>
-考試成績（2026-27 前 342 場，模型沒看過）：猜對 64.9%%，log loss 0.6227，Brier 0.2167；
-「永遠猜主隊贏」只有 51.2%%。分差平均誤差 11.1 分、總分平均誤差 15.0 分。<br>
+主場加分、休息越少扣分越多，評分差換算勝率與分差；總分用兩隊得分/失分率估計。<br>
+考試成績（2026-27 前 342 場，模型沒看過）：猜對 66.1%%，log loss 0.6232，Brier 0.2171；
+「永遠猜主隊贏」只有 51.2%%。分差平均誤差 11.2 分、總分平均誤差 15.0 分。<br>
 勝率是機率不是保證：寫 70%% 的比賽，長期大約贏七成。
 資料存在專案 data 資料夾，預測紀錄也在那裡。
 </footer>
@@ -539,16 +614,27 @@ class App:
     def __init__(self):
         self.state = load_json(STATE_FILE, new_state())
         self.predictions = load_json(PRED_FILE, [])
+        self.bpi_log = load_json(BPI_FILE, [])
         self.events = self.state.get("schedule_cache", [])
         self.lock = threading.Lock()
+        if self.state.get("version") != MODEL_VERSION:
+            # 模型參數換版：評分用新參數從種子重播，預測紀錄保留不動。
+            cache = self.state.get("schedule_cache", [])
+            last_fetch = self.state.get("last_fetch")
+            self.state = new_state()
+            self.state["schedule_cache"] = cache
+            self.state["last_fetch"] = last_fetch
+            self.events = cache
 
     def refresh(self):
         with self.lock:
             seed_from_history(self.state)
             self.events, _ok = fetch_schedule(self.state)
             self.state, self.predictions = update(self.state, self.predictions, self.events)
+            self.bpi_log = collect_bpi(self.events, self.predictions, self.bpi_log)
             save_json(STATE_FILE, self.state)
             save_json(PRED_FILE, self.predictions)
+            save_json(BPI_FILE, self.bpi_log)
 
     def page(self):
         with self.lock:
