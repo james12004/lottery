@@ -51,6 +51,10 @@ interface PreGameViewProps {
   analysis: PreGameAnalysis;
   /** 訓練權重的訓練時間（例如 2026-12-06），顯示在勝率條下方。 */
   modelTrainedAt?: string;
+  /** 基礎權重版本（例如 cl-base-2026-12-20）；舊權重檔顯示 legacy-2026-12-06。 */
+  modelBaseVersion?: string;
+  /** 訓練場數（權重檔的 totalGames），顯示在勝率條下方。 */
+  modelTotalGames?: number;
   /** 運彩對照用的比賽 key（預測紀錄 id），盤口與快照都用它對齊。 */
   sportslotteryGameKey: string;
   /** 運彩對照用的比賽日期（YYYY-MM-DD）。 */
@@ -102,6 +106,8 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
   onChangeEnableMomentum,
   analysis,
   modelTrainedAt,
+  modelBaseVersion,
+  modelTotalGames,
   sportslotteryGameKey,
   sportslotteryGameDate,
   parlayGames,
@@ -191,8 +197,11 @@ export const PreGameView: React.FC<PreGameViewProps> = ({
       />
       {modelTrainedAt && (
         <p className="text-xs text-slate-500">
-          模型版本：{modelTrainedAt.slice(0, 10)} 訓練權重（backend/model_weights.json，2701
-          場）— 主場、Net 評分、B2B、動能與 eFG 係數都來自這組權重，不是寫死數字。
+          {`模型版本：${modelTrainedAt.slice(0, 10)} 訓練權重（${modelTotalGames ?? 2701} 場${
+            modelBaseVersion && modelBaseVersion !== 'legacy-2026-12-06'
+              ? `，${modelBaseVersion}`
+              : ''
+          }）— 主場、Net 評分、B2B、動能與 eFG 係數都來自這組權重，不是寫死數字。`}
         </p>
       )}
 
