@@ -16,11 +16,13 @@ NBA 今日勝率清單
   每隊有一個強弱評分。打完一場，贏的加分、輸的扣分，
   贏強隊加得多、輸弱隊扣得多，贏越多分調整越大。
   主場有加分；休息越少扣分越多（昨天有打扣最多、休息一天扣少一點）。
+  每個球員有一個價值分數；主力缺陣，球隊實力扣掉他的價值，
+  傷兵名單每天向 ESPN 抓，確定缺陣全扣、出賽成疑扣一半。
   兩隊評分差換算成勝率與預測贏幾分；
   預測總分用兩隊的得分率與失分率估計。
   參數用前 2,460 場調好（只看調參段成績），
   再用後 342 場考試（考試只考一次、不挑參數）：
-  猜對 66.1%、log loss 0.6232、Brier 0.2171，
+  猜對 66.1%、log loss 0.6221、Brier 0.2164，
   「永遠猜主隊贏」只有 51.2%。
   另外每天收集 ESPN 的勝率預測存檔，累積資料之後驗證它能不能幫忙。
 """
@@ -31,8 +33,10 @@ import html
 import json
 import math
 import os
+import re
 import sys
 import threading
+import unicodedata
 import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
@@ -57,15 +61,29 @@ TOTAL_SHRINK = 1.1      # 總分預測放大係數
 LEAGUE_PTS = 114.0      # 聯盟平均單隊得分（初始值）
 BASE_RATING = 1500.0
 
-MODEL_VERSION = "elo2-2026-12-11"
+# 球員缺陣調整參數（同樣只用調參段驗證挑出）：
+# 驗證 log loss 0.5942 -> 0.5823、猜對 69.0% -> 69.3%；
+# 考試 log loss 0.6232 -> 0.6221、猜對 66.1% 不變。
+ADJ_COEF = 5.0          # 缺陣價值換算評分點的係數
+PRIOR_MIN = 150.0       # 球員價值向聯盟平均收縮的強度（分鐘）
+DECAY_GAMES = 15.0      # 球員價值半衰期（出賽場數）
+EXP_WINDOW = 20         # 預期上場分鐘看最近幾場
+REG_MIN = 6.0           # 預期分鐘達此值才算輪替球員
+REPL_PM = 0.10          # 替補球員每分鐘價值
+LEAGUE_GS_PM = 0.30     # 聯盟平均每分鐘價值
+RAMP_GAMES = 30         # 球季前幾場調整力道漸增到全開
+
+MODEL_VERSION = "elo3-2026-12-11"
 EXAM = {
-    "games": 342, "accuracy": 0.661, "logloss": 0.6232, "brier": 0.2171,
-    "always_home": 0.512, "margin_mae": 11.17, "total_mae": 15.00,
+    "games": 342, "accuracy": 0.661, "logloss": 0.6221, "brier": 0.2164,
+    "always_home": 0.512, "margin_mae": 11.16, "total_mae": 15.00,
 }
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 SEED_CSV = DATA_DIR / "seed_games.csv"
+SEED_MISSING = DATA_DIR / "seed_missing.csv"
+SEED_PLAYERS = DATA_DIR / "seed_players.json"
 STATE_FILE = DATA_DIR / "state.json"
 PRED_FILE = DATA_DIR / "predictions.json"
 BPI_FILE = DATA_DIR / "bpi_log.json"
@@ -86,6 +104,25 @@ TEAM_ZH = {
     "OKC": "雷霆", "ORL": "魔術", "PHI": "76人", "PHX": "太陽",
     "POR": "拓荒者", "SAC": "國王", "SAS": "馬刺", "TOR": "暴龍",
     "UTA": "爵士", "WAS": "巫師",
+}
+
+# ESPN 傷兵名單的球隊全名 -> 本程式縮寫
+ESPN_TEAM_NAME = {
+    "Atlanta Hawks": "ATL", "Boston Celtics": "BOS", "Brooklyn Nets": "BKN",
+    "Charlotte Hornets": "CHA", "Chicago Bulls": "CHI",
+    "Cleveland Cavaliers": "CLE", "Dallas Mavericks": "DAL",
+    "Denver Nuggets": "DEN", "Detroit Pistons": "DET",
+    "Golden State Warriors": "GSW", "Houston Rockets": "HOU",
+    "Indiana Pacers": "IND", "LA Clippers": "LAC",
+    "Los Angeles Clippers": "LAC", "Los Angeles Lakers": "LAL",
+    "Memphis Grizzlies": "MEM", "Miami Heat": "MIA",
+    "Milwaukee Bucks": "MIL", "Minnesota Timberwolves": "MIN",
+    "New Orleans Pelicans": "NOP", "New York Knicks": "NYK",
+    "Oklahoma City Thunder": "OKC", "Orlando Magic": "ORL",
+    "Philadelphia 76ers": "PHI", "Phoenix Suns": "PHX",
+    "Portland Trail Blazers": "POR", "Sacramento Kings": "SAC",
+    "San Antonio Spurs": "SAS", "Toronto Raptors": "TOR",
+    "Utah Jazz": "UTA", "Washington Wizards": "WAS",
 }
 
 
@@ -120,6 +157,9 @@ def new_state():
         "processed_ids": [], "processed_keys": [],
         "schedule_cache": [], "last_fetch": None, "fetch_ok": False,
         "seeded": False,
+        # 球員層級：players 以姓名 key 為準；team_games 本季各隊已打場數
+        "players": {}, "team_games": {}, "player_season": None,
+        "boxscore_ids": [], "players_seeded": False,
     }
 
 
@@ -148,8 +188,8 @@ def rating_diff(state, home, away, home_rest, away_rest):
     return rh - ra + HOME_ADV + rest_penalty(away_rest) - rest_penalty(home_rest)
 
 
-def predict(state, home, away, home_rest, away_rest):
-    diff = rating_diff(state, home, away, home_rest, away_rest)
+def predict(state, home, away, home_rest, away_rest, adj_diff=0.0):
+    diff = rating_diff(state, home, away, home_rest, away_rest) + adj_diff
     p_home = 1.0 / (1.0 + 10.0 ** (-diff / PROB_SCALE))
     margin = diff * MARGIN_COEF  # 正數 = 主隊預測贏幾分
     ho = state["off"].get(home, LEAGUE_PTS)
@@ -161,14 +201,15 @@ def predict(state, home, away, home_rest, away_rest):
     return p_home, margin, total
 
 
-def apply_result(state, home, away, home_pts, away_pts, home_rest, away_rest, date_et):
-    """一場打完：更新評分與得分/失分率。"""
+def apply_result(state, home, away, home_pts, away_pts, home_rest, away_rest,
+                 date_et, adj_diff=0.0):
+    """一場打完：更新評分與得分/失分率。adj_diff 是該場的缺陣調整（評分點）。"""
     season = season_of(date_et)
     if state["season"] is not None and season != state["season"]:
         regress_to_mean(state)
     state["season"] = season
 
-    diff = rating_diff(state, home, away, home_rest, away_rest)
+    diff = rating_diff(state, home, away, home_rest, away_rest) + adj_diff
     p_home = 1.0 / (1.0 + 10.0 ** (-diff / PROB_SCALE))
     y = 1.0 if home_pts > away_pts else 0.0
     win_diff = diff if y else -diff
@@ -186,28 +227,153 @@ def apply_result(state, home, away, home_pts, away_pts, home_rest, away_rest, da
 
 
 def seed_from_history(state):
-    """第一次執行：重播歷史種子資料，建立目前評分。"""
+    """第一次執行：重播歷史種子資料，建立目前評分（含缺陣調整，與驗證一致）。"""
     if state.get("seeded") or not SEED_CSV.exists():
         return
     last_played = {}
+    team_games = {}
+    season = None
+    missing = {}
+    if SEED_MISSING.exists():
+        with open(SEED_MISSING, "r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                missing["%s|%s|%s" % (row["date"], row["away"], row["home"])] = (
+                    float(row["home_missing"]), float(row["away_missing"]))
     with open(SEED_CSV, "r", encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
             date_et = datetime.strptime(row["date"], "%Y-%m-%d").date()
+            if season is not None and row["season"] != season:
+                team_games = {}
+            season = row["season"]
 
             def rest(team):
                 prev = last_played.get(team)
                 return (date_et - prev).days - 1 if prev else 4
 
+            def scale(team):
+                return min(1.0, team_games.get(team, 0) / RAMP_GAMES)
+
+            home_missing, away_missing = missing.get(
+                "%s|%s|%s" % (row["date"], row["away"], row["home"]), (0.0, 0.0))
+            adj_diff = -ADJ_COEF * (
+                scale(row["home"]) * home_missing
+                - scale(row["away"]) * away_missing)
             apply_result(
                 state, row["home"], row["away"],
                 int(row["home_pts"]), int(row["away_pts"]),
                 rest(row["home"]), rest(row["away"]), date_et,
+                adj_diff=adj_diff,
             )
             last_played[row["home"]] = date_et
             last_played[row["away"]] = date_et
+            team_games[row["home"]] = team_games.get(row["home"], 0) + 1
+            team_games[row["away"]] = team_games.get(row["away"], 0) + 1
             key = "%s|%s|%s" % (row["date"], row["away"], row["home"])
             state["processed_keys"].append(key)
     state["seeded"] = True
+
+
+# ---------------------------------------------------------------- 球員層級
+def name_key(name):
+    """球員姓名正規化，ESPN 與種子檔對照用。"""
+    s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    s = re.sub(r"[^a-z ]", "", s.lower()).strip()
+    parts = [p for p in s.split() if p not in ("jr", "sr", "ii", "iii", "iv")]
+    return " ".join(parts)
+
+
+def seed_players(state):
+    """第一次執行：載入球員種子（價值與上場分鐘紀錄）。"""
+    if state.get("players_seeded") or not SEED_PLAYERS.exists():
+        return
+    seed = load_json(SEED_PLAYERS, {})
+    state["players"] = seed.get("players", {})
+    state["team_games"] = seed.get("team_games", {})
+    state["player_season"] = seed.get("season")
+    state["seed_through"] = seed.get("through", "")
+    state["players_seeded"] = True
+
+
+def player_value(player):
+    """球員每分鐘價值（向聯盟平均收縮）。"""
+    return ((player["gs"] + PRIOR_MIN * LEAGUE_GS_PM)
+            / (player["min"] + PRIOR_MIN))
+
+
+def expected_minutes(player, team):
+    lst = player.get("teams", {}).get(team, [])
+    return sum(lst) / len(lst) if lst else 0.0
+
+
+def missing_value(state, team, absent):
+    """缺陣損失：absent = {姓名key: 權重}（確定缺陣 1、出賽成疑 0.5）。
+
+    回傳 (損失值, 缺陣主力姓名清單)。損失值乘上 ADJ_COEF 與球季漸進
+    比例後才是評分點。
+    """
+    total = 0.0
+    names = []
+    for key, weight in absent.items():
+        player = state["players"].get(key)
+        if not player:
+            continue
+        exp_min = expected_minutes(player, team)
+        if exp_min < REG_MIN:
+            continue
+        loss = max(0.0, player_value(player) - REPL_PM) * exp_min * weight
+        total += loss
+        if exp_min >= 15:
+            names.append((loss, player["name"]))
+    names.sort(reverse=True)
+    return total, [n for _l, n in names[:4]]
+
+
+def adj_diff_for(state, home, away, injuries):
+    """一場比賽的缺陣調整（評分點，正數對主隊有利）與缺陣名單。"""
+    def scale(team):
+        return min(1.0, state["team_games"].get(team, 0) / RAMP_GAMES)
+
+    home_loss, home_names = missing_value(state, home, injuries.get(home, {}))
+    away_loss, away_names = missing_value(state, away, injuries.get(away, {}))
+    adj = -ADJ_COEF * (scale(home) * home_loss - scale(away) * away_loss)
+    return adj, home_names, away_names
+
+
+def game_score(pts, fgm, fga, ftm, fta, orb, drb, stl, ast, blk, pf, tov):
+    return (pts + 0.4 * fgm - 0.7 * fga - 0.4 * (fta - ftm)
+            + 0.7 * orb + 0.3 * drb + stl + 0.7 * ast + 0.7 * blk
+            - 0.4 * pf - tov)
+
+
+def apply_boxscore(state, team, rows, date_et):
+    """一場打完：更新該隊球員價值與上場分鐘紀錄。rows = [(姓名, 分鐘, 價值分)]"""
+    season = season_of(date_et)
+    if state.get("player_season") is not None and season != state["player_season"]:
+        # 新球季：球員價值與分鐘紀錄重置（驗證顯示舊價值弊大於利）
+        state["players"] = {}
+        state["team_games"] = {}
+    state["player_season"] = season
+    decay = 0.5 ** (1.0 / DECAY_GAMES)
+    played = {}
+    for name, mins, gs in rows:
+        if mins > 0:
+            played[name_key(name)] = (name, mins, gs)
+    known = {k for k, p in state["players"].items()
+             if team in p.get("teams", {})} | set(played)
+    for key in known:
+        player = state["players"].setdefault(
+            key, {"name": played.get(key, (key,))[0], "gs": 0.0, "min": 0.0,
+                  "teams": {}})
+        lst = player["teams"].setdefault(team, [])
+        lst.append(round(played[key][1], 1) if key in played else 0.0)
+        if len(lst) > EXP_WINDOW:
+            del lst[:len(lst) - EXP_WINDOW]
+    for key, (name, mins, gs) in played.items():
+        player = state["players"][key]
+        player["name"] = name
+        player["gs"] = player["gs"] * decay + gs
+        player["min"] = player["min"] * decay + mins
+    state["team_games"][team] = state["team_games"].get(team, 0) + 1
 
 
 # ---------------------------------------------------------------- ESPN 抓取
@@ -281,6 +447,88 @@ def fetch_schedule(state):
     return state.get("schedule_cache", []), False
 
 
+def fetch_injuries():
+    """抓 ESPN 傷兵名單。回傳 {球隊縮寫: {姓名key: 權重}}，抓不到回傳 {}。
+
+    確定缺陣（Out/Suspension）權重 1，出賽成疑（Day-To-Day）權重 0.5。
+    """
+    url = ("https://site.api.espn.com/apis/site/v2/sports/basketball/"
+           "nba/injuries")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.load(resp)
+    except Exception:
+        return {}
+    out = {}
+    for team in data.get("injuries", []):
+        abbr = ESPN_TEAM_NAME.get(team.get("displayName", ""))
+        if not abbr:
+            continue
+        for inj in team.get("injuries", []):
+            status = inj.get("status", "")
+            if status in ("Out", "Suspension"):
+                weight = 1.0
+            elif status == "Day-To-Day":
+                weight = 0.5
+            else:
+                continue
+            name = inj.get("athlete", {}).get("displayName", "")
+            if name:
+                out.setdefault(abbr, {})[name_key(name)] = weight
+    return out
+
+
+def fetch_boxscore(game_id):
+    """抓一場已結束比賽的球員數據。回傳 {球隊縮寫: [(姓名, 分鐘, 價值分)]}。
+
+    抓不到回傳 None（下次執行再試）。
+    """
+    url = ("https://site.api.espn.com/apis/site/v2/sports/basketball/"
+           "nba/summary?event=%s" % game_id)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.load(resp)
+        result = {}
+        for team_block in data["boxscore"]["players"]:
+            abbr = ESPN_ABBR.get(team_block["team"]["abbreviation"],
+                                 team_block["team"]["abbreviation"])
+            stats = team_block["statistics"][0]
+            labels = stats["labels"]
+            idx = {label: i for i, label in enumerate(labels)}
+            rows = []
+            for athlete in stats["athletes"]:
+                s = athlete["stats"]
+                if not s:
+                    continue
+
+                def num(label):
+                    try:
+                        return float(s[idx[label]] or 0)
+                    except Exception:
+                        return 0.0
+
+                def made_att(label):
+                    try:
+                        made, att = s[idx[label]].split("-")
+                        return float(made), float(att)
+                    except Exception:
+                        return 0.0, 0.0
+
+                fgm, fga = made_att("FG")
+                ftm, fta = made_att("FT")
+                gs = game_score(num("PTS"), fgm, fga, ftm, fta,
+                                num("OREB"), num("DREB"), num("STL"),
+                                num("AST"), num("BLK"), num("PF"), num("TO"))
+                rows.append((athlete["athlete"]["displayName"],
+                             num("MIN"), gs))
+            result[abbr] = rows
+        return result or None
+    except Exception:
+        return None
+
+
 # ---------------------------------------------------------------- 更新流程
 def rest_days(team, game_date_et, team_dates):
     """距上一場休息幾天（0 = 背靠背）。查不到上一場就當休息充足。"""
@@ -290,10 +538,13 @@ def rest_days(team, game_date_et, team_dates):
     return (game_date_et - max(prev)).days - 1
 
 
-def update(state, predictions, events):
+def update(state, predictions, events, injuries=None):
     """處理已結束比賽、結算預測、為未開打比賽建立預測。"""
+    injuries = injuries or {}
     processed_ids = set(state["processed_ids"])
     processed_keys = set(state["processed_keys"])
+    boxscore_ids = set(state.get("boxscore_ids", []))
+    seed_through = state.get("seed_through") or ""
     pred_by_id = {p["game_id"]: p for p in predictions}
 
     # 每隊比賽日期（判斷背靠背用，含已排定的未來比賽）
@@ -312,24 +563,32 @@ def update(state, predictions, events):
         if not e["completed"]:
             continue
         key = "%s|%s|%s" % (e["date_et"], e["away"], e["home"])
-        if e["id"] in processed_ids or key in processed_keys:
-            continue
         date_et = datetime.strptime(e["date_et"], "%Y-%m-%d").date()
-        apply_result(
-            state, e["home"], e["away"], e["home_score"], e["away_score"],
-            rest_days(e["home"], date_et, team_dates),
-            rest_days(e["away"], date_et, team_dates),
-            date_et,
-        )
-        processed_ids.add(e["id"])
-        processed_keys.add(key)
-        pred = pred_by_id.get(e["id"])
-        if pred and not pred.get("settled"):
-            home_won = e["home_score"] > e["away_score"]
-            pred["settled"] = True
-            pred["home_score"] = e["home_score"]
-            pred["away_score"] = e["away_score"]
-            pred["hit"] = (pred["pick"] == e["home"]) == home_won
+        if e["id"] not in processed_ids and key not in processed_keys:
+            pred = pred_by_id.get(e["id"])
+            adj = pred.get("adj_diff", 0.0) if pred else 0.0
+            apply_result(
+                state, e["home"], e["away"], e["home_score"], e["away_score"],
+                rest_days(e["home"], date_et, team_dates),
+                rest_days(e["away"], date_et, team_dates),
+                date_et, adj_diff=adj,
+            )
+            processed_ids.add(e["id"])
+            processed_keys.add(key)
+            if pred and not pred.get("settled"):
+                home_won = e["home_score"] > e["away_score"]
+                pred["settled"] = True
+                pred["home_score"] = e["home_score"]
+                pred["away_score"] = e["away_score"]
+                pred["hit"] = (pred["pick"] == e["home"]) == home_won
+        # 球員數據（種子日期之後的比賽才抓，種子已含之前的）
+        if e["id"] not in boxscore_ids and e["date_et"] > seed_through:
+            box = fetch_boxscore(e["id"])
+            if box:
+                for team in (e["home"], e["away"]):
+                    if team in box:
+                        apply_boxscore(state, team, box[team], date_et)
+                boxscore_ids.add(e["id"])
 
     # 2) 未開打：建立預測（同一場只預測一次）
     now = datetime.now(timezone.utc)
@@ -340,10 +599,13 @@ def update(state, predictions, events):
         if tip < now - timedelta(hours=6) or tip > now + timedelta(hours=36):
             continue
         date_et = datetime.strptime(e["date_et"], "%Y-%m-%d").date()
+        adj, missing_home, missing_away = adj_diff_for(
+            state, e["home"], e["away"], injuries)
         p_home, margin, total = predict(
             state, e["home"], e["away"],
             rest_days(e["home"], date_et, team_dates),
             rest_days(e["away"], date_et, team_dates),
+            adj_diff=adj,
         )
         pick = e["home"] if p_home >= 0.5 else e["away"]
         pred = {
@@ -352,6 +614,8 @@ def update(state, predictions, events):
             "prob": round(max(p_home, 1 - p_home), 4),
             "p_home": round(p_home, 4),
             "margin": round(abs(margin), 1), "total": round(total, 1),
+            "adj_diff": round(adj, 2),
+            "missing_home": missing_home, "missing_away": missing_away,
             "settled": False, "hit": None,
             "made_at": now.isoformat(),
         }
@@ -360,6 +624,7 @@ def update(state, predictions, events):
 
     state["processed_ids"] = sorted(processed_ids)
     state["processed_keys"] = sorted(processed_keys)
+    state["boxscore_ids"] = sorted(boxscore_ids)
     return state, predictions
 
 
@@ -461,11 +726,22 @@ def render_page(state, predictions, events):
         if not p:
             continue
         prob_pct = p["prob"] * 100
+        missing_parts = []
+        if p.get("missing_away"):
+            missing_parts.append("%s 缺 %s" % (
+                TEAM_ZH.get(e["away"], e["away"]),
+                "、".join(p["missing_away"])))
+        if p.get("missing_home"):
+            missing_parts.append("%s 缺 %s" % (
+                TEAM_ZH.get(e["home"], e["home"]),
+                "、".join(p["missing_home"])))
+        missing_note = ('<div class="note">%s</div>'
+                        % html.escape("；".join(missing_parts))) if missing_parts else ""
         rows.append(
             '<tr>'
             '<td class="time">%s</td>'
             '<td class="match"><span class="%s">%s</span><span class="at">@</span>'
-            '<span class="%s">%s</span></td>'
+            '<span class="%s">%s</span>%s</td>'
             '<td class="pick">%s</td>'
             '<td class="prob"><span class="prob-num">%.0f%%</span>'
             '<span class="bar"><span style="width:%.0f%%"></span></span></td>'
@@ -477,6 +753,7 @@ def render_page(state, predictions, events):
                 html.escape(team_label(e["away"])),
                 "picked" if p["pick"] == e["home"] else "",
                 html.escape(team_label(e["home"])),
+                missing_note,
                 html.escape(team_label(p["pick"])),
                 prob_pct, prob_pct, p["margin"], p["total"],
             )
@@ -592,8 +869,8 @@ def render_page(state, predictions, events):
 %(fin_section)s
 <footer>
 模型 %(version)s：每隊一個強弱評分，打完一場就調整（贏強隊加得多、輸弱隊扣得多），
-主場加分、休息越少扣分越多，評分差換算勝率與分差；總分用兩隊得分/失分率估計。<br>
-考試成績（2026-27 前 342 場，模型沒看過）：猜對 66.1%%，log loss 0.6232，Brier 0.2171；
+主場加分、休息越少扣分越多，主力缺陣扣球員價值，評分差換算勝率與分差；總分用兩隊得分/失分率估計。<br>
+考試成績（2026-27 前 342 場，模型沒看過）：猜對 66.1%%，log loss 0.6221，Brier 0.2164；
 「永遠猜主隊贏」只有 51.2%%。分差平均誤差 11.2 分、總分平均誤差 15.0 分。<br>
 勝率是機率不是保證：寫 70%% 的比賽，長期大約贏七成。
 資料存在專案 data 資料夾，預測紀錄也在那裡。
@@ -618,19 +895,24 @@ class App:
         self.events = self.state.get("schedule_cache", [])
         self.lock = threading.Lock()
         if self.state.get("version") != MODEL_VERSION:
-            # 模型參數換版：評分用新參數從種子重播，預測紀錄保留不動。
+            # 模型換版：評分與球員價值從種子重建；已結算預測保留，
+            # 未結算的用新模型重新算（都還沒開打）。
             cache = self.state.get("schedule_cache", [])
             last_fetch = self.state.get("last_fetch")
             self.state = new_state()
             self.state["schedule_cache"] = cache
             self.state["last_fetch"] = last_fetch
             self.events = cache
+            self.predictions = [p for p in self.predictions if p.get("settled")]
 
     def refresh(self):
         with self.lock:
             seed_from_history(self.state)
+            seed_players(self.state)
             self.events, _ok = fetch_schedule(self.state)
-            self.state, self.predictions = update(self.state, self.predictions, self.events)
+            injuries = fetch_injuries()
+            self.state, self.predictions = update(
+                self.state, self.predictions, self.events, injuries)
             self.bpi_log = collect_bpi(self.events, self.predictions, self.bpi_log)
             save_json(STATE_FILE, self.state)
             save_json(PRED_FILE, self.predictions)
