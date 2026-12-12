@@ -815,9 +815,9 @@ def render_page(state, predictions, events):
         pick_txt = ("賽前選 %s（%.0f%%）" % (team_label(p["pick"]), p["prob"] * 100)) if p else ""
         live_rows.append(
             '<tr><td class="time">比賽中</td>'
-            '<td class="match">%s @ %s</td>'
+            '<td class="match">%s</td>'
             '<td class="num">%d : %d</td><td class="note">%s</td></tr>' % (
-                html.escape(team_label(e["away"])), html.escape(team_label(e["home"])),
+                match_cell(e, p),
                 e["away_score"], e["home_score"], html.escape(pick_txt)))
 
     fin_rows = []
@@ -853,6 +853,43 @@ def render_page(state, predictions, events):
                 match_cell(e, p),
                 detail,
                 e["away_score"], e["home_score"], html.escape(pick_txt), verdict))
+
+    # 全部預測紀錄（已結算，新的在上；每場可點開看詳細）
+    hist_rows = []
+    for p in reversed(settled):
+        if p.get("home_score") is None or p.get("away_score") is None:
+            continue
+        pseudo = {"home": p["home"], "away": p["away"], "completed": True,
+                  "home_score": p["home_score"], "away_score": p["away_score"]}
+        verdict = ('<span class="hit">猜中</span>' if p["hit"]
+                   else '<span class="miss">沒中</span>')
+        hist_rows.append(
+            '<tr><td class="time">%s</td>'
+            '<td class="match">%s</td>'
+            '<td class="num">%d : %d</td>'
+            '<td class="note">選 %s %.0f%%</td><td>%s</td></tr>' % (
+                fmt_tip(p["tip_utc"]), match_cell(pseudo, p),
+                p["away_score"], p["home_score"],
+                html.escape(team_label(p["pick"])), p["prob"] * 100, verdict))
+    hist_summary = ""
+    if hist_rows:
+        scored_all = [p for p in settled
+                      if p.get("home_score") is not None
+                      and p.get("away_score") is not None]
+        hits_all = sum(1 for p in scored_all if p["hit"])
+        def margin_err_all(p):
+            actual = (p["home_score"] - p["away_score"]
+                      if p["pick"] == p["home"]
+                      else p["away_score"] - p["home_score"])
+            return abs(p["margin"] - actual)
+        hist_summary = (
+            "共 %d 場，猜對 %d 場（%.0f%%），分差平均誤差 %.1f 分，"
+            "總分平均誤差 %.1f 分" % (
+                len(scored_all), hits_all,
+                hits_all / len(scored_all) * 100,
+                sum(margin_err_all(p) for p in scored_all) / len(scored_all),
+                sum(abs(p["total"] - p["home_score"] - p["away_score"])
+                    for p in scored_all) / len(scored_all)))
 
     updated = ""
     if state.get("last_fetch"):
@@ -953,6 +990,7 @@ def render_page(state, predictions, events):
 </table>
 %(live_section)s
 %(fin_section)s
+%(hist_section)s
 <footer>
 模型 %(version)s：每隊一個強弱評分，打完一場就調整（贏強隊加得多、輸弱隊扣得多），
 主場加分、休息越少扣分越多，主力缺陣扣球員價值，評分差換算勝率與分差；總分用兩隊得分/失分率估計。<br>
@@ -968,6 +1006,11 @@ def render_page(state, predictions, events):
         "rows": "\n".join(rows),
         "live_section": ("<h2>比賽中</h2><table>%s</table>" % "\n".join(live_rows)) if live_rows else "",
         "fin_section": ("<h2>最近結束</h2><table>%s</table>" % "\n".join(fin_rows)) if fin_rows else "",
+        "hist_section": (
+            "<h2>全部預測紀錄</h2>"
+            '<p class="sub">%s。點隊名看每場詳細。</p>'
+            "<table>%s</table>" % (hist_summary, "\n".join(hist_rows))
+        ) if hist_rows else "",
         "version": MODEL_VERSION,
     }
 
