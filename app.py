@@ -775,20 +775,35 @@ def render_page(state, predictions, events):
     fin_rows = []
     for e in finished[:15]:
         p = pred_by_id.get(e["id"])
+        detail = ""
         if p and p.get("settled"):
             verdict = '<span class="hit">猜中</span>' if p["hit"] else '<span class="miss">沒中</span>'
             pick_txt = "選 %s %.0f%%" % (team_label(p["pick"]), p["prob"] * 100)
+            # 分差/總分預測 vs 實際（分差以所選隊伍角度：正=贏，負=輸）
+            if p["pick"] == e["home"]:
+                actual_margin = e["home_score"] - e["away_score"]
+            else:
+                actual_margin = e["away_score"] - e["home_score"]
+            actual_total = e["home_score"] + e["away_score"]
+            margin_word = "贏" if actual_margin >= 0 else "輸"
+            detail = ('<div class="note">分差預測贏 %.1f（實際%s %d，誤差 %.1f）'
+                      '・總分預測 %.0f（實際 %d，誤差 %.0f）</div>' % (
+                          p["margin"], margin_word, abs(actual_margin),
+                          abs(p["margin"] - actual_margin),
+                          p["total"], actual_total,
+                          abs(p["total"] - actual_total)))
         elif p:
             verdict, pick_txt = "", "選 %s %.0f%%" % (team_label(p["pick"]), p["prob"] * 100)
         else:
             verdict, pick_txt = "", "（無賽前預測）"
         fin_rows.append(
             '<tr><td class="time">%s</td>'
-            '<td class="match">%s @ %s</td>'
+            '<td class="match">%s @ %s%s</td>'
             '<td class="num">%d : %d</td>'
             '<td class="note">%s</td><td>%s</td></tr>' % (
                 fmt_tip(e["tip_utc"]),
                 html.escape(team_label(e["away"])), html.escape(team_label(e["home"])),
+                detail,
                 e["away_score"], e["home_score"], html.escape(pick_txt), verdict))
 
     updated = ""
@@ -801,6 +816,21 @@ def render_page(state, predictions, events):
     record_chip = ""
     if recent:
         record_chip = '<span class="chip">近 %d 場猜對 %d 場</span>' % (len(recent), recent_hits)
+        scored = [p for p in recent
+                  if p.get("home_score") is not None and p.get("away_score") is not None]
+        if scored:
+            def margin_err(p):
+                actual = (p["home_score"] - p["away_score"]
+                          if p["pick"] == p["home"]
+                          else p["away_score"] - p["home_score"])
+                return abs(p["margin"] - actual)
+            margin_mae = sum(margin_err(p) for p in scored) / len(scored)
+            total_mae = sum(
+                abs(p["total"] - p["home_score"] - p["away_score"])
+                for p in scored) / len(scored)
+            record_chip += ('<span class="chip">分差平均誤差 %.1f 分</span>'
+                            '<span class="chip">總分平均誤差 %.1f 分</span>'
+                            % (margin_mae, total_mae))
 
     return """<!DOCTYPE html>
 <html lang="zh-Hant"><head><meta charset="utf-8">
