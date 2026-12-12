@@ -720,6 +720,56 @@ def render_page(state, predictions, events):
     recent = settled[-30:]
     recent_hits = sum(1 for p in recent if p["hit"])
 
+    def detail_html(e, p):
+        """點開比賽看的詳細：預測內容、缺陣、（已結束）實際與誤差。"""
+        if not p:
+            return ""
+        lines = []
+        lines.append("預測選 %s，勝率 %.0f%%（主隊勝率 %.0f%%）" % (
+            team_label(p["pick"]), p["prob"] * 100,
+            p.get("p_home", 0) * 100))
+        if e["completed"] and p.get("settled"):
+            if p["pick"] == e["home"]:
+                actual_margin = e["home_score"] - e["away_score"]
+            else:
+                actual_margin = e["away_score"] - e["home_score"]
+            actual_total = e["home_score"] + e["away_score"]
+            lines.append("分差：預測贏 %.1f 分，實際%s %d 分，誤差 %.1f 分" % (
+                p["margin"], "贏" if actual_margin >= 0 else "輸",
+                abs(actual_margin), abs(p["margin"] - actual_margin)))
+            lines.append("總分：預測 %.0f 分，實際 %d 分，誤差 %.0f 分" % (
+                p["total"], actual_total, abs(p["total"] - actual_total)))
+            lines.append("結果：%s（%s %d : %d %s）" % (
+                "猜中" if p["hit"] else "沒中",
+                team_label(e["away"]), e["away_score"],
+                e["home_score"], team_label(e["home"])))
+        else:
+            lines.append("預測分差：%s 贏 %.1f 分" % (
+                team_label(p["pick"]), p["margin"]))
+            lines.append("預測總分：%.0f 分" % p["total"])
+        for side, key in (("客隊", "missing_away"), ("主隊", "missing_home")):
+            names = p.get(key) or []
+            lines.append("%s缺陣：%s" % (
+                side, "、".join(names) if names else "無"))
+        adj = p.get("adj_diff", 0)
+        if adj:
+            lines.append("缺陣調整：%+.1f 評分點（正數有利主隊）" % adj)
+        if p.get("made_at"):
+            made = datetime.fromisoformat(p["made_at"]).astimezone(TAIPEI)
+            lines.append("預測時間：%s" % made.strftime("%m/%d %H:%M"))
+        body = "".join('<div>%s</div>' % html.escape(x) for x in lines)
+        return '<div class="detail">%s</div>' % body
+
+    def match_cell(e, p, away_cls="", home_cls=""):
+        label = ('<span class="%s">%s</span><span class="at">@</span>'
+                 '<span class="%s">%s</span>' % (
+                     away_cls, html.escape(team_label(e["away"])),
+                     home_cls, html.escape(team_label(e["home"]))))
+        if not p:
+            return label
+        return ('<details><summary title="點開看詳細">%s</summary>%s</details>'
+                % (label, detail_html(e, p)))
+
     rows = []
     for e in upcoming:
         p = pred_by_id.get(e["id"])
@@ -740,8 +790,7 @@ def render_page(state, predictions, events):
         rows.append(
             '<tr>'
             '<td class="time">%s</td>'
-            '<td class="match"><span class="%s">%s</span><span class="at">@</span>'
-            '<span class="%s">%s</span>%s</td>'
+            '<td class="match">%s%s</td>'
             '<td class="pick">%s</td>'
             '<td class="prob"><span class="prob-num">%.0f%%</span>'
             '<span class="bar"><span style="width:%.0f%%"></span></span></td>'
@@ -749,10 +798,9 @@ def render_page(state, predictions, events):
             '<td class="num">總分 %.0f</td>'
             '</tr>' % (
                 fmt_tip(e["tip_utc"]),
-                "picked" if p["pick"] == e["away"] else "",
-                html.escape(team_label(e["away"])),
-                "picked" if p["pick"] == e["home"] else "",
-                html.escape(team_label(e["home"])),
+                match_cell(e, p,
+                           "picked" if p["pick"] == e["away"] else "",
+                           "picked" if p["pick"] == e["home"] else ""),
                 missing_note,
                 html.escape(team_label(p["pick"])),
                 prob_pct, prob_pct, p["margin"], p["total"],
@@ -798,11 +846,11 @@ def render_page(state, predictions, events):
             verdict, pick_txt = "", "（無賽前預測）"
         fin_rows.append(
             '<tr><td class="time">%s</td>'
-            '<td class="match">%s @ %s%s</td>'
+            '<td class="match">%s%s</td>'
             '<td class="num">%d : %d</td>'
             '<td class="note">%s</td><td>%s</td></tr>' % (
                 fmt_tip(e["tip_utc"]),
-                html.escape(team_label(e["away"])), html.escape(team_label(e["home"])),
+                match_cell(e, p),
                 detail,
                 e["away_score"], e["home_score"], html.escape(pick_txt), verdict))
 
@@ -872,6 +920,14 @@ def render_page(state, predictions, events):
   .bar span { display:block; height:100%%; background:#f5a623; }
   .num { white-space:nowrap; color:#c9d1d9; }
   .note { color:#8b949e; font-size:13px; white-space:nowrap; }
+  details summary { cursor:pointer; list-style:none; }
+  details summary::-webkit-details-marker { display:none; }
+  details summary:hover { color:#f5a623; }
+  details summary::after { content:" ▸"; color:#8b949e; font-size:12px; }
+  details[open] summary::after { content:" ▾"; }
+  .detail { margin:8px 0 2px; padding:10px 12px; background:#11161d;
+            border:1px solid #21262d; border-radius:6px; color:#c9d1d9;
+            font-size:13.5px; line-height:1.75; white-space:nowrap; }
   .hit { color:#3fb950; font-weight:700; }
   .miss { color:#f85149; font-weight:700; }
   .empty { color:#8b949e; text-align:center; padding:28px 0; }
